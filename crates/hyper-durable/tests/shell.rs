@@ -2807,3 +2807,33 @@ fn the_quorum_patience_reaches_the_core_and_an_overflow_is_refused() {
     ));
     assert_eq!(r.core().raft.quorum_patience(), 9);
 }
+
+/// A three-voter leader keeps its lead while a majority of voters are trusted (including when one
+/// peer is suspected), and steps down to follower in the same term with no leader once both other
+/// voters are suspected.
+#[test]
+fn resign_without_quorum_steps_down_only_when_majority_is_suspected() {
+    let mut rs = trio();
+    rs[0].campaign().unwrap();
+    carry(&mut rs);
+    assert!(rs[0].is_leader());
+    let term = rs[0].term();
+
+    // All three voters trusted: stays leader.
+    rs[0].resign_without_quorum().unwrap();
+    assert!(rs[0].is_leader());
+    assert_eq!(rs[0].term(), term);
+
+    // Suspecting one of two peers still leaves 2/3 trusted: stays leader.
+    rs[0].suspect(2).unwrap();
+    rs[0].resign_without_quorum().unwrap();
+    assert!(rs[0].is_leader());
+    assert_eq!(rs[0].term(), term);
+
+    // Suspecting the second peer leaves only self trusted (1/3): steps down in same term.
+    rs[0].suspect(3).unwrap();
+    rs[0].resign_without_quorum().unwrap();
+    assert!(!rs[0].is_leader());
+    assert_eq!(rs[0].term(), term);
+    assert_eq!(rs[0].leader(), 0);
+}

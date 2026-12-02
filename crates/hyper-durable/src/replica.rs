@@ -925,6 +925,15 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         })
     }
 
+    /// Relinquish a service's lead when its detector says it lacks a quorum.
+    /// A suspicion on a single link still leaves a three-voter leader a majority.
+    pub fn resign_without_quorum(&mut self) -> Result<(), ReplicaError> {
+        self.guarded(|r| {
+            let resigned = r.node.resign_without_quorum();
+            r.heard(resigned)
+        })
+    }
+
     /// The owner's detectors trust `member`'s node again.
     pub fn trust(&mut self, member: u64) -> Result<(), ReplicaError> {
         self.guarded(|r| {

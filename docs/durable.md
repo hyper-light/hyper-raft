@@ -1700,7 +1700,7 @@ Tests (`crates/hyper-durable/tests`):
   `systemic_threshold` freezing mass automated eviction when `>= floor((n − 1)/2)` voters — `2`
   for 3–4 voters, `1` for `<= 2` — or `systemic_peers` go suspect concurrently) paired with
   `QuorumGuard` (`ShrinkDecision::{Allow, EvenQuorumCliff}`, `check_shrink`, `check_plan`).
-- **Shared-WAL D1 recovery hardening in `hyper-log` (`crates/hyper-log/src/{format,recover,lib}.rs`):**
+- **Shared-WAL D1 recovery hardening in `hyper-log` (`crates/hyper-log/src/{format,recover,device,owner/write,writer,lib}.rs`):**
   - *Uncached tail double-read:* before erasing a failing unconfirmed tail frame, recovery performs
     a second independent direct `BlockFile::read_exact_at` bypassing `Reader`'s RAM window; a
     transient read glitch that verifies cleanly on re-read is accepted (`transient_reads += 1`)

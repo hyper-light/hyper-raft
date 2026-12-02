@@ -717,4 +717,49 @@ mod tests {
         assert_eq!(shedder.decide_rank(1, t0), ShedDecision::Shed);
         assert_eq!(shedder.decide_rank(0, t0), ShedDecision::Admit);
     }
+
+    #[test]
+    fn endpoint_send_frame_at_auto_clears_expired_shed_and_stays_monotonic() {
+        let t0 = anchor();
+        let (mut a, _addr_a, _b, _addr_b) = make_pair(t0);
+        let shed_until = t0 + Duration::from_secs(5);
+
+        // Arm shedding for 5s; rank > 0 is refused while rank == 0 passes before expiry.
+        a.shed_for(t0, Duration::from_secs(5));
+        assert_eq!(
+            a.send_frame_at(t0 + Duration::from_secs(1), 2, 1, Kind::Snapshot, b"shed"),
+            Err(Refusal::Busy)
+        );
+        a.send_frame_at(t0 + Duration::from_secs(1), 2, 0, Kind::Append, b"crit")
+            .unwrap();
+
+        // At `shed_until` with ZERO prior `handle_timeout` or `handle_datagram`, `send_frame_at`
+        // auto-clears the expired shed window and admits non-critical work immediately.
+        a.send_frame_at(shed_until, 2, 1, Kind::Snapshot, b"after-expiry")
+            .unwrap();
+        assert_eq!(a.load_shedder().expiry(), None);
+        assert!(!a.shed_active(shed_until));
+
+        // Advance `core.now` to `t0 + 6s`, install a shedder expiring at `t0 + 5s`, and pass a
+        // stale earlier timestamp `t0 + 1s`: monotonic `core.now.max(now)` (`t0 + 6s`) must still
+        // admit and clear the expired shedder instead of regressing to `t0 + 1s`.
+        let t6 = t0 + Duration::from_secs(6);
+        a.send_frame_at(t6, 2, 1, Kind::Snapshot, b"advance-clock")
+            .unwrap();
+        let mut stale_shedder = LoadShedder::new();
+        stale_shedder.shed_until(shed_until);
+        a.set_load_shedder(stale_shedder);
+        a.send_frame_at(
+            t0 + Duration::from_secs(1),
+            2,
+            1,
+            Kind::Snapshot,
+            b"stale-timestamp",
+        )
+        .unwrap();
+        assert_eq!(a.load_shedder().expiry(), None);
+
+        #[cfg(feature = "oracle")]
+        assert_eq!(a.oracle_mismatches(), 0);
+    }
 }

@@ -206,20 +206,18 @@ impl EvictionLimiter {
     }
 
     /// Updates the rate window dynamically (e.g. as measured `election_span` moves) without
-    /// discarding prior arrival history or relaxing an already-frozen rate limit. Zero durations
-    /// are ignored.
+    /// discarding prior arrival history, relaxing an already-frozen rate limit, or ratcheting
+    /// across widen/shrink oscillations. Zero durations are ignored.
     pub fn set_window(&mut self, window: Duration) {
-        if window.is_zero() {
+        if window.is_zero() || window == self.window {
             return;
         }
-        let prev_allow = self
-            .initialized
-            .then(|| self.tat_scaled.saturating_sub(self.burst_scaled()));
-        self.window = window;
-        if let Some(prev_allow) = prev_allow {
-            self.tat_scaled = self
-                .tat_scaled
-                .max(prev_allow.saturating_add(self.burst_scaled()));
+        if self.initialized {
+            let prev_allow = self.tat_scaled.saturating_sub(self.burst_scaled());
+            self.window = window;
+            self.tat_scaled = prev_allow.saturating_add(self.burst_scaled());
+        } else {
+            self.window = window;
         }
     }
 
@@ -563,5 +561,43 @@ mod tests {
             limiter.try_evict(prev_next, 5, 1, 1),
             EvictionDecision::Allow
         );
+
+        // Widen-then-shrink oscillation (10s -> 60s -> 10s) after 1 of 2 evictions must NOT
+        // ratchet `tat_scaled` upward: stays Allow with exact `next_budget_ns() == Some(100s)`.
+        const SEC: u64 = 1_000_000_000;
+        let mut osc = EvictionLimiter::new(EvictionBudget {
+            window: Duration::from_secs(10),
+            max_evictions: 2,
+            systemic_peers: None,
+        });
+        assert_eq!(osc.try_evict(100 * SEC, 5, 1, 1), EvictionDecision::Allow);
+        assert_eq!(osc.next_budget_ns(), Some(100 * SEC));
+        osc.set_window(Duration::from_secs(60));
+        assert_eq!(osc.next_budget_ns(), Some(100 * SEC));
+        osc.set_window(Duration::from_secs(10));
+        assert_eq!(osc.next_budget_ns(), Some(100 * SEC));
+        assert_eq!(osc.check(100 * SEC, 5, 1, 1), EvictionDecision::Allow);
+
+        // Shrinking window while frozen (20s -> 10s) preserves `next_budget_ns()` exactly without
+        // extending the freeze.
+        let mut shrink = EvictionLimiter::new(EvictionBudget {
+            window: Duration::from_secs(20),
+            max_evictions: 2,
+            systemic_peers: None,
+        });
+        assert_eq!(shrink.try_evict(0, 5, 1, 1), EvictionDecision::Allow);
+        assert_eq!(shrink.try_evict(0, 5, 1, 1), EvictionDecision::Allow);
+        assert_eq!(shrink.next_budget_ns(), Some(10 * SEC));
+        assert_eq!(
+            shrink.check(5 * SEC, 5, 1, 1),
+            EvictionDecision::FrozenBudget
+        );
+        shrink.set_window(Duration::from_secs(10));
+        assert_eq!(shrink.next_budget_ns(), Some(10 * SEC));
+        assert_eq!(
+            shrink.check(5 * SEC, 5, 1, 1),
+            EvictionDecision::FrozenBudget
+        );
+        assert_eq!(shrink.check(10 * SEC, 5, 1, 1), EvictionDecision::Allow);
     }
 }

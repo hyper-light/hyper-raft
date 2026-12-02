@@ -1249,6 +1249,16 @@ impl Liveness {
             .map(|pair| pair.trust_at(&local, self.judged_ns))
     }
 
+    /// The local incarnation, or the incarnation from the last accepted heartbeat of `peer`.
+    /// An attached peer from which no heartbeat has arrived has no observed incarnation.
+    pub fn observed_run(&self, peer: PeerId) -> Option<u64> {
+        if peer == self.local {
+            Some(self.run)
+        } else {
+            self.pairs.get(&peer).and_then(Pair::observed_run)
+        }
+    }
+
     /// Whether `peer`'s run announced its stop and no heartbeat of its next run has come
     /// ([`Change::Stopped`]): what an owner tells a core it gives the peer anew
     /// (`RawNode::stopped`).
@@ -1307,5 +1317,97 @@ impl Liveness {
     /// owner keeps to start its next run from (`hyper_timing::Exposure::of`).
     pub fn history(&self) -> Exposure {
         self.exposure
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Sink {
+        beats: Vec<(PeerId, Vec<u8>)>,
+        changes: Vec<Change>,
+        flushes: usize,
+    }
+
+    impl Output for Sink {
+        fn heartbeat(&mut self, peer: PeerId, message: &[u8]) {
+            self.beats.push((peer, message.to_vec()));
+        }
+        fn flush(&mut self) {
+            self.flushes += 1;
+        }
+        fn change(&mut self, change: Change) {
+            self.changes.push(change);
+        }
+    }
+
+    fn emit_beat(sender: &mut Liveness, now_ns: u64) -> Vec<u8> {
+        let mut sink = Sink::default();
+        sender.poll(now_ns, &mut sink);
+        if sink.beats.is_empty() && sink.flushes > 0 {
+            let done_ns = now_ns + 100_000;
+            sender.on_durable(Write::Liveness, now_ns, done_ns);
+            sender.poll(done_ns, &mut sink);
+        }
+        assert_eq!(sink.beats.len(), 1);
+        sink.beats.remove(0).1
+    }
+
+    fn node(local: PeerId, run: u64) -> Liveness {
+        let mut liveness = Liveness::new(Settings {
+            local,
+            run,
+            max_peers: 8,
+            history: Exposure::new(),
+            resolution: Duration::from_nanos(1),
+        })
+        .unwrap();
+        liveness.on_durable(Write::Log, 1_000, 2_000);
+        liveness
+    }
+
+    /// `Liveness::observed_run` reports the local run for self, `None` for unattached or unheard
+    /// peers, and tracks the latest accepted peer incarnation across restarts (ignoring stale runs).
+    #[test]
+    fn observed_run_tracks_local_and_accepted_peer_incarnations() {
+        let mut a = node(1, 10);
+        assert_eq!(a.observed_run(1), Some(10));
+        assert_eq!(a.observed_run(2), None, "unattached peer");
+
+        a.attach(2).unwrap();
+        assert_eq!(a.observed_run(2), None, "attached but unheard");
+
+        // Measure `a`'s timer granularity once so incoming heartbeats are accepted.
+        let _ = emit_beat(&mut a, 1_000_000);
+        let wake = a.wake().expect("next heartbeat wake scheduled");
+        a.on_wait(wake, wake + 100);
+        assert!(a.granularity().is_some());
+
+        let mut sink = Sink::default();
+
+        // Peer 2 sends a heartbeat from run 42.
+        let mut b = node(2, 42);
+        b.attach(1).unwrap();
+        let beat_42 = emit_beat(&mut b, 10_000_000);
+
+        a.on_heartbeat(2, &beat_42, 10_500_000, &mut sink).unwrap();
+        assert_eq!(a.observed_run(2), Some(42));
+
+        // Peer 2 restarts on run 43 and sends a heartbeat; observed_run advances.
+        let mut b_new = node(2, 43);
+        b_new.attach(1).unwrap();
+        let beat_43 = emit_beat(&mut b_new, 20_000_000);
+
+        a.on_heartbeat(2, &beat_43, 20_500_000, &mut sink).unwrap();
+        assert_eq!(a.observed_run(2), Some(43));
+
+        // A stale heartbeat from run 42 is refused and does not regress observed_run.
+        assert_eq!(
+            a.on_heartbeat(2, &beat_42, 21_000_000, &mut sink),
+            Err(Refusal::Stale)
+        );
+        assert_eq!(a.observed_run(2), Some(43));
     }
 }

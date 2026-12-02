@@ -106,6 +106,14 @@ struct Held {
     segment: usize,
 }
 
+/// Where a turn hands out an event its receives made: after the turn's sends ([`Driver::poll_event`]),
+/// or before them, the caller to make them ([`Driver::poll_received`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandOut {
+    AfterSends,
+    BeforeSends,
+}
+
 /// The kernel's account of a queue, as hyper-transport takes it.
 fn account(charge: QueueCharge) -> Account {
     Account {
@@ -561,43 +569,53 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Driver<C, B,
     /// most one poll and never starves them. Datagrams taken in the drain are told at their reads,
     /// after the reading the timers are judged at; the turn sends at a reading after both.
     pub fn poll_event(&mut self, context: &mut Context<'_>) -> Poll<Result<Event<C>, RtError>> {
+        self.turns(context, HandOut::AfterSends)
+    }
+
+    /// The endpoint's next event, a turn's handed out before that turn's sends, which the caller then
+    /// owes ([`Driver::poll_received`]). Cancel-safe.
+    pub async fn received(&mut self) -> Result<Event<C>, RtError> {
+        poll_fn(|context| self.poll_received(context)).await
+    }
+
+    /// [`Driver::poll_event`] with a turn's events handed out before its sends: each turn takes what
+    /// arrived and fires the timers due, and an event that made goes at once, the turn's sends not yet
+    /// made; a turn that made none sends, and hands out an event its sends made or arms and parks, as
+    /// `poll_event`'s does. For an owner that passes what comes in onward (to another thread) and would
+    /// not have it wait for the turn's sends.
+    ///
+    /// The caller owes those sends: what the turn's receives and timers have the endpoint transmit, the
+    /// acknowledgements due, retransmissions and probes, data a window or the congestion window let go,
+    /// a handshake's next flight. It makes them with [`Driver::flush`] once it has taken the turn's
+    /// events (`endpoint().poll_event()` until none), before it awaits anything else. Until then none
+    /// of them leaves: each moment held is added to the peer's round-trip samples of the packets they
+    /// acknowledge (its smoothed round trip and probe timeout grow, and a hold past that timeout has it
+    /// probe and send again), the peer's congestion window, which these acknowledgements clock, stops
+    /// growing, and this endpoint's own retransmissions wait. A caller that polls again instead has
+    /// them sent only at a turn that makes no event: under a steady stream of events, never.
+    pub fn poll_received(&mut self, context: &mut Context<'_>) -> Poll<Result<Event<C>, RtError>> {
+        self.turns(context, HandOut::BeforeSends)
+    }
+
+    /// The turns of [`Driver::poll_event`] and [`Driver::poll_received`], which differ only in where a
+    /// turn hands out an event its receives made (`hand_out`).
+    fn turns(
+        &mut self,
+        context: &mut Context<'_>,
+        hand_out: HandOut,
+    ) -> Poll<Result<Event<C>, RtError>> {
         if let Some(event) = self.endpoint.poll_event() {
             return Poll::Ready(Ok(event));
         }
         for turn in 0..TURNS {
-            if let Err(error) = self.reconcile() {
-                return Poll::Ready(Err(error));
-            }
-            // The readiness is taken after the clock is read, so a socket a datagram reached by
-            // then is drained in this turn.
-            let cutoff = match shard_now() {
-                Ok(cutoff) => cutoff,
-                Err(error) => return Poll::Ready(Err(error)),
-            };
-            if let Err(error) = self.take_ready(context) {
-                return Poll::Ready(Err(error));
-            }
-            let whole = match self.drain(cutoff) {
-                Ok(whole) => whole,
-                Err(error) => return Poll::Ready(Err(error)),
-            };
-            let cutoff = self.instant(cutoff);
-            if (whole || turn.saturating_add(1) == TURNS)
-                && self
-                    .endpoint
-                    .poll_timeout()
-                    .is_some_and(|due| due <= cutoff)
-            {
-                self.endpoint.handle_timeout(cutoff);
-            }
-            let now = match self.now() {
+            let now = match self.receive(context, turn.saturating_add(1) == TURNS) {
                 Ok(now) => now,
                 Err(error) => return Poll::Ready(Err(error)),
             };
-            // A connection established in this turn's receives has its socket, and its path's
-            // ceiling, before its first transmission: its first MTU probe is never past the path.
-            if let Err(error) = self.reconcile() {
-                return Poll::Ready(Err(error));
+            if hand_out == HandOut::BeforeSends
+                && let Some(event) = self.endpoint.poll_event()
+            {
+                return Poll::Ready(Ok(event));
             }
             let more = self.send(now);
             if let Some(event) = self.endpoint.poll_event() {
@@ -641,6 +659,33 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Driver<C, B,
         }
         self.take_fired()?;
         Ok(())
+    }
+
+    /// A turn's receive half: the peers' sockets matched to the endpoint's connections, the clock
+    /// read, the readiness that fired taken (arming none), what arrived by that reading drained, the
+    /// timers due at it fired where every drain was whole or at the poll's `last` turn
+    /// ([`Driver::poll_event`]), and the sockets matched again. Now, for the turn's send half.
+    fn receive(&mut self, context: &mut Context<'_>, last: bool) -> Result<Instant, RtError> {
+        self.reconcile()?;
+        // The readiness is taken after the clock is read, so a socket a datagram reached by then is
+        // drained in this turn.
+        let cutoff = shard_now()?;
+        self.take_ready(context)?;
+        let whole = self.drain(cutoff)?;
+        let cutoff = self.instant(cutoff);
+        if (whole || last)
+            && self
+                .endpoint
+                .poll_timeout()
+                .is_some_and(|due| due <= cutoff)
+        {
+            self.endpoint.handle_timeout(cutoff);
+        }
+        let now = self.now()?;
+        // A connection established in this turn's receives has its socket, and its path's
+        // ceiling, before its first transmission: its first MTU probe is never past the path.
+        self.reconcile()?;
+        Ok(now)
     }
 
     /// Polls the sockets' readiness waits, arming them as needed; whether one fired. The listener's

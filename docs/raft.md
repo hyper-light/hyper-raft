@@ -1067,6 +1067,35 @@ What remains. A leader frees its window to a follower only on durable answers, w
 commit's throughput by the followers' flushes past what the window holds (sixty-four clients: p50
 792 µs).
 
+### 3.8 Hardening primitives: Witness voters, no-even-cliff guard, campaign control and flapping telemetry
+
+Additive, sans-io core extensions keeping `ConfState`, `ConfChangeType`, `Configuration::from_parts`
+and `wire.rs` byte- and source-compatible:
+
+- **Non-electable `Witness` voters (`Config::witness`, `Configuration::{set_witness, is_witness,
+  witnesses}`, `RawNode::{set_witness, is_witness}`, `Raft::{set_witness, is_witness}`):**
+  witnesses persist full Raft WAL entries (preserving Log Matching, Leader Completeness and
+  existing `MsgAppend`/`MsgSnapshot` wire formats) and participate in quorum voting, but are never
+  promotable (`Raft::promotable` returns `false`), reject direct `campaign()` with
+  `Error::NotPromotable`, and are skipped by leadership transfer (`hand_over`, `hand_leadership_on`,
+  `MsgTransferLeader`). Witness marks are preserved across `simple`, `enter_joint`, `leave_joint`
+  and `Raft::restore` for IDs that remain voters. The durable shell (`docs/durable.md` §15.1) skips
+  `StateMachine::apply` on witnesses.
+- **No-even-cliff configuration guard (`Config::forbid_even_quorum_shrink`,
+  `Configuration::is_even_quorum_shrink`):** opt-in (default `false`); rejects direct shrinks from
+  `before_voters` to an even `after_voters >= 2` (such as `3 -> 2` or `5 -> 4`) with
+  `Error::Settings` while allowing joint replacements (`3 -> 3`), leaving a joint configuration,
+  and two-step add-then-remove (`3 -> 4 -> 3`).
+- **Observability-only `FlappingDetector` (`src/flapping.rs`):** pure sans-io fixed-capacity ring
+  (`FlappingConfig::from_election_span`, `FlappingDetector::{new, from_election_span, observe,
+  report, is_flapping}`, `FlappingReport`, `Transition`) tracking term/leader churn over a
+  caller-supplied `election_span`-derived window with zero allocations after construction and zero
+  delay or throttling of elections.
+- **Quorum resignation and campaign hold (`Raft::resign_without_quorum`, `Raft::hold_campaigns`
+  and matching `RawNode` methods):** allows an owner to step down a leader that lost quorum without
+  waiting for ticks, and holds campaigns across wakes and `MsgTimeoutNow` until released while
+  still permitting voting for other candidates.
+
 ## 4. The crates that follow
 
 | Crate | What | Steps and gate |

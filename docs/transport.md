@@ -2442,6 +2442,45 @@ Tests (hyper-rt-transport `tests/held_still.rs`, real sockets, the hold the only
   side was polled first closed it.
 - hyper-rt `a_receive_is_whole_when_it_took_all_that_was_queued_as_it_began`.
 
+## 4aq. Runtime, TLS, QUIC and endpoint interoperability refinements
+
+Additive hooks upstreamed for multi-homed hosts, forwarding drivers and listener handshake gating:
+
+- **QUIC handshake progress (`hyper-quic`, patch Q35):** `Connection::handshake_progress` returns a
+  monotonically non-decreasing counter of newly ordered CRYPTO bytes received, newly acknowledged
+  Initial/Handshake CRYPTO bytes, and installed key spaces, allowing listeners to reclaim stalled
+  handshakes without changing wire behavior.
+- **UDP local-address receive and source-selected send (`hyper-rt`, `hyper-transport`,
+  `hyper-rt-transport`):** Linux and macOS sockets enable `IP_PKTINFO` / `IPV6_RECVPKTINFO`,
+  populate `Arrival::to`, and send replies via `Batched::send_segments_from` (clamping macOS
+  payload headroom by `SO_SNDBUF - CMSG_SPACE` in `netsys::source_payload_room`, handling macOS
+  connected-socket `EISCONN`, and preserving `unwritten()` receive rings; Windows/sim delegate to
+  portable sends). `Endpoint` and `Driver` echo received destination addresses on replies. Tests:
+  `hyper-rt/tests/udp_local_address.rs`, `hyper-rt/tests/ring_growth.rs`.
+- **Receive/send driver split and TLS/negotiated hooks:** `Driver::poll_received` /
+  `Driver::received` (`hyper-rt-transport`, `tests/received.rs`) splits `poll_event` at the
+  receive/send seam for forwarding callers; `ConnectionCommon::set_max_fragment_size` (`hyper-tls`)
+  bounds outbound TLS record fragments; `Endpoint::negotiated` (`hyper-transport`) reports the
+  negotiated protocol parameters on an established peer connection.
+
+## 4ar. Opt-in overload shedding and shared backoff primitives
+
+- **`LoadShedder` (`crates/hyper-transport/src/shed.rs`, `ShedDecision::{Admit, Shed}`,
+  `ShedStats`):** opt-in, sans-io, timestamped overload shedding wired onto `Endpoint` via additive
+  methods (`set_load_shedder`, `shed_for`, `shed_active`, `clear_shed`, `load_shedder`) while
+  leaving `AdmissionLimits`, `Limits`, `Config` and `Refusal` unchanged. Inactive by default
+  (`shed_until: None`). Once armed for `duration`, non-critical traffic (`Classes::rank(class) >=
+  min_shed_rank.max(1)`) is refused with existing `Refusal::Busy` without occupying server exchange
+  slots or emitting `Event::Request`; highest-urgency traffic (`Classes::rank(class) == 0`, e.g.
+  consensus heartbeats and SWIM refutations) is unconditionally exempt. Shed state checks strictly
+  `now < shed_until` and auto-clears on clock advance even with zero intervening traffic.
+- **Shared backoff and storm-containment primitives:** `hyper_transport::spread` re-exports
+  `hyper_timing::backoff::spread` alongside `decorrelated_jitter`, `jitter_retry_after`,
+  `RetryBudget`, `CircuitBreaker` and `FailSlowGrader` (`docs/timing.md` §2.11).
+- **Deterministic simulation suite:** `crates/hyper-transport/tests/hardening_sim.rs` (`twice()`-
+  checked over live `Endpoint` bursts, `LoadShedder` auto-expiry, storm containment and fail-slow
+  grading).
+
 ## 5. Consumers
 
 slates, focal and mantle each vendor a snapshot of the conformed crates, recording the hyper-raft revision

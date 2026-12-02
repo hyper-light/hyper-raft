@@ -1668,4 +1668,43 @@ Tests (`crates/hyper-durable/tests`):
   marks (a marked member of three campaigning on its log, one of two asking no one), the unwind
   boundary, the owner's turns, parts and refusals on hyper-log, and the threads
   an owner's sixty-four groups cost (none of their own).
+- `hardening_sim.rs`: deterministic `twice()` `hyper-sim` VOPR suite covering 2-data-voter +
+  1-`Witness` crash failover without electing or applying on `Witness`, `QuorumGuard` /
+  `EvictionLimiter` partition freeze and `3 -> 2` even-cliff rejection vs `3 -> 4 -> 3`,
+  `FlappingDetector` churn telemetry without blocking elections, and `hyper-log` D1 double-read /
+  verified-frame single-group quarantine.
+
+### 15.1 Hardening primitives, Witness shell and quiet-reopen snapshot serving
+
+- **Quiet-reopen snapshot serving (`src/replica.rs`):** under lazy reopen imaging (no eager
+  snapshot pinned at `Replica::open`), `Replica::drive` (`prepare_asked`, guarded by
+  `self.stall.is_none()` so stalled replicas emit no Raft messages) and `Kind::Start` compaction
+  completion immediately serve `MsgSnapshot` to waiting peers matching either an explicit
+  `pending_request_snapshot != 0 && pending_request_snapshot <= offered` or a lagging peer with
+  `pending_request_snapshot == 0 && next_index <= start`, requiring zero post-reopen proposals or
+  ticks (`tests/shell.rs`).
+- **`Witness` shell integration (`Replica::{is_witness, is_peer_witness, set_witness,
+  set_peer_witness}`):** mirrors `Config::witness` and peer witness marks (`docs/raft.md` §3.8),
+  persists full Raft WAL entries and advances `applied()`, skips `StateMachine::apply` on all
+  normal entries, skips local state-machine snapshot imaging on `compact()`, and reopens cleanly
+  past compacted WAL starts without requiring user-state snapshots.
+- **Partition-safe eviction and quorum-cliff guard (`src/quorum_guard.rs`):** pure sans-io,
+  zero-allocation `EvictionLimiter` (`EvictionBudget::from_span`,
+  `EvictionDecision::{Allow, FrozenSystemic, FrozenBudget}`, scaled GCRA rate limiting and
+  `systemic_threshold` freezing mass automated eviction when `>= floor((n − 1)/2)` voters — `2`
+  for 3–4 voters, `1` for `<= 2` — or `systemic_peers` go suspect concurrently) paired with
+  `QuorumGuard` (`ShrinkDecision::{Allow, EvenQuorumCliff}`, `check_shrink`, `check_plan`).
+- **Shared-WAL D1 recovery hardening in `hyper-log` (`crates/hyper-log/src/{format,recover,lib}.rs`):**
+  - *Uncached tail double-read:* before erasing a failing unconfirmed tail frame, recovery performs
+    a second independent direct `BlockFile::read_exact_at` bypassing `Reader`'s RAM window; a
+    transient read glitch that verifies cleanly on re-read is accepted (`transient_reads += 1`)
+    without erasing valid tail bytes, while persistent torn tails fail both reads and are erased.
+  - *Fail-closed opt-in `Log::open_quarantining` (`try_open_quarantining`, `open_quarantining_with`,
+    `QuarantineRecovery`, `QuarantinedGroup`):* leaves `Log::open -> Recovery` unchanged. Any
+    mid-file outer frame-CRC or sealed-log MAC failure strictly fails closed (`LogError::Damaged` /
+    `LogError::Tampered`) so sibling Raft votes (`HardState`) can never be dropped silently.
+    Single-group quarantine applies only inside frames whose outer header and CRC/MAC verified
+    cleanly, using `format::records_quarantining` to isolate an inner `entry_crc`-failed group
+    into `recovery.damaged` + `quarantined` while preserving all sibling groups intact.
+
 

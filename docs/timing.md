@@ -2513,6 +2513,53 @@ nearest rank as the largest value its bucket holds: the quantile is at most that
 eighth at most. A metrics page renders count, sum and fixed quantiles (p50, p90, p99, p99.9 and the
 most), which keeps its cardinality fixed; tools read the raw buckets.
 
+### 2.11 Hardening primitives: backoff, storm containment, SWIM extensions and corroboration
+
+Additive, sans-io, zero-lock hardening primitives across `hyper-timing`, `hyper-swim` and
+`hyper-liveness`, each caller-configured or derived from measured distributions with zero arbitrary
+constants and full backward wire/source compatibility:
+
+- **`hyper-timing` (`src/{backoff,retry_budget,fail_slow,folds}.rs`):**
+  - `Exposure::node_time` exposes accumulated node-time exposure beside failure counts.
+  - `backoff::{spread, decorrelated_jitter, jitter_retry_after}`: overflow-free 128-bit jittered
+    backoff and server `retry_after` spacing bounded by caller-measured `G` or RTT (Brooker, AWS
+    Architecture Blog 2015). `spread` is re-exported at `hyper_transport::spread`.
+  - `retry_budget::{RetryBudget, RetryBudgetConfig, RetryRefusal}` and
+    `{CircuitBreaker, CircuitBreakerConfig, BreakerState, BreakerRefusal}`: allocation-free
+    token-bucket retry amplification cap and per-peer `Closed -> Open -> HalfOpen` breaker driven
+    strictly by caller `now: Instant`, with exponential or jittered open backoff (`on_failure`,
+    `on_failure_jittered`).
+  - `fail_slow::{FailSlowGrader, FailSlowConfig, FailSlowGrade, FailSlowSummary, FailSlowError}`:
+    peer-median gray-failure grader (`Healthy -> Suspect -> Drain`, Gunawi et al., FAST 2018) with
+    caller-configured integer ratios and hysteresis (`min_peers >= 3`), isolating single slow
+    outliers while staying immune to uniform fleet-wide slowdowns.
+- **`hyper-swim` (`src/{codec,detector,extension,membership}.rs`):**
+  - Append-only `TAG_EXTEND = 7` via `codec::{SwimFrame, ExtendMessage, SwimFrameError}` with
+    zero-alloc `encode_into`/`decode`, leaving `SwimMessage` (tags `1..=6`), `SwimWireError`,
+    `TAG_ACK` and `OUTSTANDING = 3` byte-for-byte unchanged.
+  - `Detector::set_extension_base` (default `1`), `Detector::extension_base` and
+    `Detector::on_extend`: wires `ExtensionTracker`'s halving witnessed grants (totalling at most
+    `1×` base) and accounts for `B = extension_base.max(1)` in `detection_bound()` as
+    `(1 + B)(2m − 1) + 1` periods. `overloaded == true` always returns
+    `ExtensionDecision::Denied(ExtensionDenial::Overloaded)` and marks the sender overloaded.
+  - Zero-magic VOPR guards preserving measured `Wakes`/`G` and `condemn_pending()` local health:
+    decoupled contiguous `pool_seq` so unanswered probes to `Suspect`/`Dead` peers never open loss
+    gaps in the pool `LinkEstimator`; bounded `u64::BITS`-window per-peer relay reliability ranking
+    (`Detector::on_indirect_ack_from`, `on_indirect_nack`, silent timeouts,
+    `ExtendMessage::overloaded`) deprioritizing overloaded or failing relays; derived burst relay
+    widening bounded by `OUTSTANDING`; zombie rejoin incarnation jump past observed `Dead(inc)`
+    (`Membership::advance_incarnation_past`, `Detector::rejoin_past`).
+  - Deterministic `twice()` VOPR suite: `crates/hyper-swim/tests/hardening_sim.rs`.
+- **`hyper-liveness` (`src/{lib,pair,group}.rs`):**
+  - `Liveness::observed_run` reports the peer's newest observed monotonic run.
+  - Self-contained `CorroborationKind::{IndirectReachable, BusyProgress}` and
+    `Liveness::note_corroboration` / `Liveness::corroboration` (zero `hyper-swim` dependency;
+    `Change` and `Refusal` enums unchanged): opt-in hold bounded strictly by one measured suspicion
+    margin (`point + α`) so asymmetric direct drops do not trigger spurious elections while truly
+    silent peers still expire and unilateral `Change::DiskSlow` detection is never suppressed.
+  - Opt-in per-group `GroupHealth` overlay (`src/group.rs`, §3 item 4 below).
+  - Deterministic `twice()` VOPR suite: `crates/hyper-liveness/tests/hardening_sim.rs`.
+
 ## 3. Open, to be measured before it is fixed
 
 Items 2, 6 and 7 and part of 3 are settled by the traces (§2.6) and implemented in L-1's estimator
@@ -2546,9 +2593,14 @@ and election law; the remaining items keep their numbers, and item 10 is what L-
   mattering, and they are models. The candidate stands, to be measured on real links: seed a new
   link's history from its node's other links, since the stalls measured here are the hosts', not
   the links'. The fleet's first link has nothing to seed from.
-- **4. A group stalled on a live node.** Node-pair detection does not see one group wedged while
-  its node is healthy; groups with work still exchange appends, and a follower whose forwarded
-  proposals make no progress needs a rule that is not a timer constant.
+- **4. A group stalled on a live node. Overlay built in `hyper-liveness` (`src/group.rs`).**
+  Node-pair detection stays `O(1)` in group count and does not suspect a live node for one wedged
+  group. Opt-in `GroupHealth` (`GroupState::{Healthy, Wedged}`, `GroupId`, `GroupChange`,
+  `GroupRefusal`) tracks bounded `(group, peer)` work waits (`note_pending`, `note_progress`,
+  `clear_pending`, `poll`) and flags a group `Wedged` only once its wait passes both the peer's
+  measured `PairReport::freshness` and the group's own RFC 6298 progress `FlushTail` while the
+  peer stays `Trust::Trusted` and its node-pair heartbeat count continues advancing, with zero
+  per-group heartbeats and zero hardcoded timers.
 - **5. Kernel receive timestamps on Windows.** Confirmed against Microsoft's documentation
   (`docs/research/timing.md`, "Winsock timestamping"): `SIO_TIMESTAMPING` exists from build 20348,
   but its receive stamps are attached by a NIC miniport driver that reports timestamping

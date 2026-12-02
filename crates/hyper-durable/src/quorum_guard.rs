@@ -50,7 +50,8 @@ pub enum ShrinkDecision {
 /// `election_span` or peer-repair duration); no policy constants are hardcoded here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EvictionBudget {
-    /// Sliding rate window over which at most `max_evictions` evictions are budgeted.
+    /// Sliding rate window over which at most `max_evictions` evictions are budgeted. Zero fails
+    /// closed with [`EvictionDecision::FrozenBudget`].
     pub window: Duration,
     /// Maximum evictions permitted per [`EvictionBudget::window`]. Zero freezes all automated
     /// evictions with [`EvictionDecision::FrozenBudget`].
@@ -87,11 +88,12 @@ impl EvictionBudget {
 /// with scaled GCRA rate limiting (ITU-T I.371).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EvictionLimiter {
-    window_ns: u128,
+    window: Duration,
     max_evictions: u32,
     systemic_peers: Option<usize>,
     /// Theoretical arrival time in scaled nanoseconds (`1 ns == max_evictions` ticks), avoiding
-    /// any integer division rounding drift when `window_ns` is not divisible by `max_evictions`.
+    /// any integer division rounding drift when `window` in nanoseconds is not divisible by
+    /// `max_evictions`.
     tat_scaled: u128,
     initialized: bool,
 }
@@ -100,7 +102,7 @@ impl EvictionLimiter {
     /// Creates a new limiter from `budget`.
     pub fn new(budget: EvictionBudget) -> Self {
         Self {
-            window_ns: budget.window.as_nanos(),
+            window: budget.window,
             max_evictions: budget.max_evictions,
             systemic_peers: budget.systemic_peers,
             tat_scaled: 0,
@@ -175,7 +177,7 @@ impl EvictionLimiter {
 
     /// Charges one eviction at `now_ns` against the rate budget.
     pub fn record_eviction(&mut self, now_ns: u64) {
-        if self.max_evictions == 0 {
+        if self.max_evictions == 0 || self.window.is_zero() {
             return;
         }
         let now_scaled = self.scale(now_ns);
@@ -184,14 +186,14 @@ impl EvictionLimiter {
         } else {
             now_scaled
         };
-        self.tat_scaled = base.saturating_add(self.window_ns);
+        self.tat_scaled = base.saturating_add(self.window.as_nanos());
         self.initialized = true;
     }
 
     /// Earliest monotonic timestamp in nanoseconds when the rate budget will permit the next
-    /// eviction; `None` if `max_evictions == 0`.
+    /// eviction; `None` if `max_evictions == 0` or `window.is_zero()`.
     pub fn next_budget_ns(&self) -> Option<u64> {
-        if self.max_evictions == 0 {
+        if self.max_evictions == 0 || self.window.is_zero() {
             return None;
         }
         if !self.initialized {
@@ -204,14 +206,16 @@ impl EvictionLimiter {
     }
 
     /// Updates the rate window dynamically (e.g. as measured `election_span` moves) without
-    /// discarding prior arrival history.
+    /// discarding prior arrival history. Zero durations are ignored.
     pub fn set_window(&mut self, window: Duration) {
-        self.window_ns = window.as_nanos();
+        if !window.is_zero() {
+            self.window = window;
+        }
     }
 
     /// Current configured rate window.
-    pub fn window(&self) -> Duration {
-        Duration::from_nanos(u64::try_from(self.window_ns).unwrap_or(u64::MAX))
+    pub const fn window(&self) -> Duration {
+        self.window
     }
 
     /// Maximum evictions budgeted per window.
@@ -224,11 +228,11 @@ impl EvictionLimiter {
     }
 
     fn burst_scaled(&self) -> u128 {
-        u128::from(self.max_evictions.saturating_sub(1)).saturating_mul(self.window_ns)
+        u128::from(self.max_evictions.saturating_sub(1)).saturating_mul(self.window.as_nanos())
     }
 
     fn budget_allows(&self, now_ns: u64) -> bool {
-        if self.max_evictions == 0 {
+        if self.max_evictions == 0 || self.window.is_zero() {
             return false;
         }
         if !self.initialized {
@@ -478,5 +482,40 @@ mod tests {
             guard.check_plan(&four, &shrink).unwrap(),
             ShrinkDecision::Allow
         );
+    }
+
+    #[test]
+    fn eviction_limiter_zero_window_fails_closed_and_window_is_exact() {
+        let zero = EvictionBudget {
+            window: Duration::ZERO,
+            max_evictions: 2,
+            systemic_peers: None,
+        };
+        let mut limiter = EvictionLimiter::new(zero);
+        assert_eq!(limiter.check(0, 5, 1, 1), EvictionDecision::FrozenBudget);
+        assert_eq!(
+            limiter.try_evict(100, 5, 1, 1),
+            EvictionDecision::FrozenBudget
+        );
+        assert_eq!(limiter.next_budget_ns(), None);
+
+        // `set_window(Duration::ZERO)` is ignored on an active limiter.
+        let mut live = EvictionLimiter::new(EvictionBudget {
+            window: Duration::from_secs(10),
+            max_evictions: 1,
+            systemic_peers: None,
+        });
+        live.set_window(Duration::ZERO);
+        assert_eq!(live.window(), Duration::from_secs(10));
+        assert_eq!(live.try_evict(0, 5, 1, 1), EvictionDecision::Allow);
+        assert_eq!(
+            live.try_evict(1_000, 5, 1, 1),
+            EvictionDecision::FrozenBudget
+        );
+
+        // Durations exceeding `u64::MAX` ns round-trip through `window()` without truncation.
+        let huge = Duration::new(u64::MAX / 2, 987_654_321);
+        live.set_window(huge);
+        assert_eq!(live.window(), huge);
     }
 }

@@ -368,10 +368,12 @@ pub(crate) enum Completion {
     Looked,
 }
 
-/// One verified frame of a swept tail: the file offset of its payload and its records.
+/// One verified frame of a swept tail: the file offset of its payload, its decoded records, and
+/// any group IDs whose inner `entry_crc`-corrupt records were skipped under quarantining.
 pub(crate) struct Swept {
     pub(crate) base: u64,
     pub(crate) records: Vec<Owned>,
+    pub(crate) corrupt: Vec<u128>,
 }
 
 /// Runs of entries to read back, each a block-aligned span of the file, and where each entry
@@ -941,16 +943,24 @@ impl<F: BlockFile> Device<F> {
             let body = bytes
                 .get(FRAME_HEADER_LEN..header.mac_at().unwrap_or(0))
                 .ok_or(LogError::Damaged("a frame shorter than its header says"))?;
-            let records = if self.quarantining {
-                format::records_quarantining(body, header.records).map(|d| d.records)
+            let (records, corrupt) = if self.quarantining {
+                let decoded = format::records_quarantining(body, header.records)
+                    .ok_or(LogError::Damaged("a verified frame does not decode"))?;
+                let corrupt = decoded.corrupt.into_iter().map(|bad| bad.group).collect();
+                (decoded.records, corrupt)
             } else {
-                format::records(body, header.records)
-            }
-            .ok_or(LogError::Damaged("a verified frame does not decode"))?;
+                let records = format::records(body, header.records)
+                    .ok_or(LogError::Damaged("a verified frame does not decode"))?;
+                (records, Vec::new())
+            };
             let base = offset
                 .checked_add(FRAME_HEADER_BYTES)
                 .ok_or(LogError::Damaged("an offset past u64"))?;
-            out.push(Swept { base, records });
+            out.push(Swept {
+                base,
+                records,
+                corrupt,
+            });
             offset = offset
                 .checked_add(padded)
                 .ok_or(LogError::Damaged("an offset past u64"))?;

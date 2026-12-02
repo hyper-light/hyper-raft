@@ -818,25 +818,41 @@ pub fn records(payload: &[u8], count: u32) -> Option<Vec<Owned>> {
 /// fails its inner [`entry_crc`] is that record skipped and reported in [`DecodedRecords::corrupt`],
 /// preserving all sibling groups' records in the same frame.
 pub fn records_quarantining(payload: &[u8], count: u32) -> Option<DecodedRecords> {
-    let mut r = Reader::new(payload);
+    let steps = records_quarantining_in_order(payload, count)?;
     let mut out = Vec::new();
     let mut corrupt = Vec::new();
-    for _ in 0..count {
-        let at = r.position();
-        let kind = r.u8()?;
-        let group = r.u128()?;
-        match record_quarantining(&mut r, kind, group, at)? {
+    for step in steps {
+        match step {
             Ok(decoded) => out.push(decoded),
             Err(bad) => corrupt.push(bad),
         }
-    }
-    if r.remaining() != 0 {
-        return None;
     }
     Some(DecodedRecords {
         records: out,
         corrupt,
     })
+}
+
+/// Decodes a verified frame's payload in exact record order under per-group quarantine: each
+/// element is either a decoded [`Owned`] record or a skipped [`CorruptRecord`], preserving
+/// intra-frame ordering between corrupt records and subsequent [`Owned::Removed`] records.
+/// Structural/framing errors return `None` so callers fail closed.
+pub(crate) fn records_quarantining_in_order(
+    payload: &[u8],
+    count: u32,
+) -> Option<Vec<Result<Owned, CorruptRecord>>> {
+    let mut r = Reader::new(payload);
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let at = r.position();
+        let kind = r.u8()?;
+        let group = r.u128()?;
+        out.push(record_quarantining(&mut r, kind, group, at)?);
+    }
+    if r.remaining() != 0 {
+        return None;
+    }
+    Some(out)
 }
 
 /// Decodes one record under per-group quarantine: `None` on framing error (caller fails closed),

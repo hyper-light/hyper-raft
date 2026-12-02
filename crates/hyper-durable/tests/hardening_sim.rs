@@ -44,8 +44,8 @@ use hyper_block::buf::{AlignedBuf, Alignment};
 use hyper_block::sim::SimFile;
 use hyper_check::oracle::{ElectionSafety, StateMachineSafety, Terms};
 use hyper_durable::{
-    Disk, EvictionBudget, EvictionDecision, Output, QuorumGuard, Replica, ReplicaError, Settings,
-    ShrinkDecision, StateMachine, Unbounded,
+    Disk, EvictionBudget, EvictionDecision, LogStore, Output, QuorumGuard, Replica, ReplicaError,
+    Settings, ShrinkDecision, StateMachine, Unbounded,
 };
 use hyper_log::{
     Config as LogConfig, Entries as LogEntries, Entry as LogEntry, HardState as LogHardState, Log,
@@ -744,6 +744,73 @@ fn run_witness_fault_sim(source: Source) -> Result<Record, SimError> {
             .is_empty()
     );
 
+    // Witness WAL compaction: drains compactable_bytes() to 0, advances WAL start, invokes zero
+    // machine.image() or machine.apply(), and survives crash/reopen cleanly with its ConfState.
+    let witness_now = sim.now();
+    let witness_start_before = sim.nodes[&3]
+        .replica
+        .as_ref()
+        .unwrap()
+        .log()
+        .view()
+        .unwrap()
+        .start
+        .index;
+    assert!(sim.nodes[&3].replica.as_ref().unwrap().compactable_bytes() > 0);
+    assert!(
+        sim.nodes
+            .get_mut(&3)
+            .unwrap()
+            .replica
+            .as_mut()
+            .unwrap()
+            .compact(0, witness_now, waker())
+            .unwrap()
+    );
+    sim.drive_all_up();
+    sim.run_until("witness WAL compaction drains compactable bytes", |s| {
+        s.nodes[&3].replica.as_ref().unwrap().compactable_bytes() == 0
+    })?;
+    assert!(
+        sim.nodes[&3]
+            .replica
+            .as_ref()
+            .unwrap()
+            .log()
+            .view()
+            .unwrap()
+            .start
+            .index
+            > witness_start_before
+    );
+    assert_eq!(
+        sim.nodes[&3].replica.as_ref().unwrap().machine().images,
+        0,
+        "witness compaction must never call StateMachine::image"
+    );
+    sim.crash(3);
+    sim.restart(3);
+    sim.drive_all_up();
+    assert_eq!(
+        sim.nodes[&3]
+            .replica
+            .as_ref()
+            .unwrap()
+            .configuration()
+            .voters,
+        vec![1, 2, 3]
+    );
+    assert!(
+        sim.nodes[&3]
+            .replica
+            .as_ref()
+            .unwrap()
+            .machine()
+            .now
+            .entries
+            .is_empty()
+    );
+
     Ok(sim.world.finish())
 }
 
@@ -1123,13 +1190,33 @@ fn scan_segment0_frames(file: &SimFile) -> Vec<(u64, hyper_log::format::FrameHea
     out
 }
 
+/// Deterministic logical outcomes collected by `run_d1_wal_recovery_sim` so repeated runs of the
+/// same seed verify both identical `hyper-sim` fault-parameter draws (`twice()`) and identical
+/// recovered views / quarantine reports across runs.
+#[derive(Debug, PartialEq, Eq)]
+struct D1RecoveryOutcome {
+    transient_reads: u64,
+    transient_g1_last: u64,
+    torn_transient_reads: u64,
+    torn_g1_last: u64,
+    quarantined: Vec<QuarantinedGroup>,
+    damaged: Vec<u128>,
+    sibling_g1_last: u64,
+    sibling_g3_hard: Option<LogHardState>,
+}
+
 /// D1 shared-WAL hardening driven by deterministic `hyper-sim` fault draws:
+/// - `hyper-sim::World` supplies deterministic fault parameters (`glitch_mask`, `corrupt_mask`,
+///   `file_seed`) verified via `twice()` (while `hyper_log::Log` generates OS segment nonces
+///   internally, every recovered logical view and quarantine report is identical across runs),
 /// - uncached double-read rescues transient tail read glitch (`transient_reads >= 1`),
 /// - persistent torn tail fails both reads and is erased cleanly,
 /// - mid-file outer frame-CRC corruption strictly fails closed (`LogError::Damaged`),
 /// - verified outer frame with single-group inner `entry_crc` corruption quarantines ONLY that
 ///   group while sibling groups preserve `HardState` and entries.
-fn run_d1_wal_recovery_sim(source: Source) -> Result<Record, SimError> {
+fn run_d1_wal_recovery_sim_with_outcome(
+    source: Source,
+) -> Result<(Record, D1RecoveryOutcome), SimError> {
     let limits = SimLimits {
         events: 16,
         nodes: 1,
@@ -1249,10 +1336,11 @@ fn run_d1_wal_recovery_sim(source: Source) -> Result<Record, SimError> {
         tail_offset + hyper_log::format::FRAME_HEADER_BYTES,
         glitch_mask,
     );
-    let (reopened, qr) = Log::open_quarantining(glitch, open_cfg, LOG_ID).unwrap();
-    assert!(qr.transient_reads >= 1);
-    assert!(qr.quarantined.is_empty());
-    assert_eq!(reopened.view(1).unwrap().unwrap().last, 2);
+    let (reopened, qr_transient) = Log::open_quarantining(glitch, open_cfg, LOG_ID).unwrap();
+    assert!(qr_transient.transient_reads >= 1);
+    assert!(qr_transient.quarantined.is_empty());
+    let transient_g1_last = reopened.view(1).unwrap().unwrap().last;
+    assert_eq!(transient_g1_last, 2);
     let _ = reopened.close().unwrap();
 
     // 1b) Genuine persistent torn tail (unconfirmed tail corrupt on disk): both reads fail,
@@ -1270,10 +1358,11 @@ fn run_d1_wal_recovery_sim(source: Source) -> Result<Record, SimError> {
     zero_persist.set_len(BLOCK * 2).unwrap();
     torn.write_all_at(zero_persist.as_slice(), 0).unwrap();
     torn.sync_data().unwrap();
-    let (reopened, qr) = Log::open_quarantining(torn, open_cfg, LOG_ID).unwrap();
-    assert_eq!(qr.transient_reads, 0);
-    assert!(qr.quarantined.is_empty());
-    assert_eq!(reopened.view(1).unwrap().unwrap().last, 1);
+    let (reopened, qr_torn) = Log::open_quarantining(torn, open_cfg, LOG_ID).unwrap();
+    assert_eq!(qr_torn.transient_reads, 0);
+    assert!(qr_torn.quarantined.is_empty());
+    let torn_g1_last = reopened.view(1).unwrap().unwrap().last;
+    assert_eq!(torn_g1_last, 1);
     let erased_file = reopened.close().unwrap();
     let mut verify_zero = AlignedBuf::zeroed(BLOCK, align).unwrap();
     verify_zero.set_len(BLOCK).unwrap();
@@ -1357,9 +1446,11 @@ fn run_d1_wal_recovery_sim(source: Source) -> Result<Record, SimError> {
     );
     assert_eq!(qr.recovery.damaged, vec![2]);
     assert!(matches!(opened.view(2), Err(LogError::Damaged(_))));
-    assert_eq!(opened.view(1).unwrap().unwrap().last, 2);
+    let sibling_g1_last = opened.view(1).unwrap().unwrap().last;
+    assert_eq!(sibling_g1_last, 2);
+    let sibling_g3_hard = opened.view(3).unwrap().unwrap().hard_state;
     assert_eq!(
-        opened.view(3).unwrap().unwrap().hard_state,
+        sibling_g3_hard,
         Some(LogHardState {
             term: 7,
             vote: 1,
@@ -1369,12 +1460,32 @@ fn run_d1_wal_recovery_sim(source: Source) -> Result<Record, SimError> {
     );
     let _ = opened.close().unwrap();
 
-    Ok(world.finish())
+    let outcome = D1RecoveryOutcome {
+        transient_reads: qr_transient.transient_reads,
+        transient_g1_last,
+        torn_transient_reads: qr_torn.transient_reads,
+        torn_g1_last,
+        quarantined: qr.quarantined,
+        damaged: qr.recovery.damaged,
+        sibling_g1_last,
+        sibling_g3_hard,
+    };
+    Ok((world.finish(), outcome))
+}
+
+fn run_d1_wal_recovery_sim(source: Source) -> Result<Record, SimError> {
+    run_d1_wal_recovery_sim_with_outcome(source).map(|(record, _)| record)
 }
 
 #[test]
 fn d1_double_read_and_verified_frame_quarantine_fail_closed_on_outer_crc() {
     twice(0, run_d1_wal_recovery_sim).unwrap_or_else(|e| panic!("seed 0 twice failed: {e}"));
+    let (_, run_a) = run_d1_wal_recovery_sim_with_outcome(Source::Seed(0)).unwrap();
+    let (_, run_b) = run_d1_wal_recovery_sim_with_outcome(Source::Seed(0)).unwrap();
+    assert_eq!(
+        run_a, run_b,
+        "recovered logical views and quarantine reports must be identical across runs"
+    );
     for seed in 1..4 {
         run_d1_wal_recovery_sim(Source::Seed(seed))
             .unwrap_or_else(|e| panic!("seed {seed} failed: {e}"));

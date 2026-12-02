@@ -519,14 +519,8 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// Opens a member on what `log` and `machine` hold durably (`docs/durable.md` §4.3).
     pub fn open(settings: &Settings, mut log: L, machine: M, budget: B) -> Result<Self, OpenError> {
         let witness = settings.core.witness;
-        let (durable, view) = if witness {
-            let view = log.view().map_err(OpenError::Log)?;
-            (view.start, view)
-        } else {
-            let durable = machine.durable();
-            let view = repair_at_open(&mut log, durable)?;
-            (durable, view)
-        };
+        let durable = machine.durable();
+        let view = repair_at_open(&mut log, durable)?;
         // What the member has yet to apply it reads back from its store, which may keep it.
         log.keep_after(durable.index);
         let depth = log.depth();
@@ -1855,7 +1849,9 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             if let Kind::Start(imaged) = write.kind {
                 // The log starts past what it compacted only now: a start refused changed
                 // nothing, and is the owner's to ask again (`Replica::make_again`).
-                self.imaged = Some(imaged);
+                if !self.witness {
+                    self.imaged = Some(imaged);
+                }
                 let start = self.node.store().log.bounds().map(|(start, _)| start.index);
                 let start =
                     start.map_err(|e| self.fence(Cause::Core(hyper_raft::Error::Storage(e))))?;
@@ -1865,7 +1861,9 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
                 }
                 // CP-T3.2. A peer may have requested an image before one existed.
                 // Defer serving until `drive()` runs unstalled (after any `make_again()`).
-                self.serve_compacted = true;
+                if !self.witness {
+                    self.serve_compacted = true;
+                }
             }
             return self.tell_durable_commit();
         };
@@ -2827,12 +2825,14 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// keeping `keep` entries for members that lag; true when a compaction's start went out.
     /// The start never passes the state machine's durable index (I8) nor what the log holds
     /// durably (`docs/durable.md` §4.2). Allowed while stalled: a compaction is what frees room.
+    ///
+    /// On a witness, persists `(applied, configuration)` via
+    /// [`StateMachine::install_configuration`] without calling [`StateMachine::image`] and
+    /// advances the WAL start so witness `sizes` and `compactable_bytes` drain cleanly.
     pub fn compact(&mut self, keep: u64, now: u64, waker: &Waker) -> Result<bool, ReplicaError> {
         self.guarded(|r| {
-            // A witness skips user state-machine materialization, so it must never call
-            // `machine.image()` or emit a user-state snapshot, and keeps its WAL intact.
             if r.witness {
-                return Ok(false);
+                return r.compact_witness(keep, now, waker);
             }
             let persisted = r.machine.persist();
             r.machine_did(persisted)?;
@@ -2852,34 +2852,86 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             let term = term.map_err(|e| r.fence(Cause::Core(hyper_raft::Error::Storage(e))))?;
             // The image a member behind the new start is sent, ready before the start moves.
             let imaged = r.prepare()?;
-            // The log is compacted only through what it states committed, stated with it.
-            let hard = (index > r.issued.commit).then_some(HardState {
-                commit: index,
-                ..r.issued
-            });
-            let write = Write {
-                start: Some(Point { index, term }),
-                hard_state: hard,
-                ..Write::default()
-            };
-            let submitted = r.node.store_mut().log.submit(&write, waker);
-            let state = r.submitted_state(submitted)?;
-            if let Some(hard) = hard {
-                r.issued = hard;
-            }
-            r.writes_made.starts = r.writes_made.starts.saturating_add(1);
-            r.writes.push_back(Out {
-                kind: Kind::Start(imaged),
-                state,
-                messages: Vec::new(),
-                tip: (0, 0),
-                commit: hard.map(|h| h.commit),
-                vote: false,
-                start: true,
-                submitted: now,
-            });
-            Ok(true)
+            r.submit_compaction_start(index, term, imaged, now, waker)
         })
+    }
+
+    /// Persists a witness's metadata (`applied`, `configuration`) via
+    /// [`StateMachine::install_configuration`] without invoking [`StateMachine::image`], then
+    /// advances the WAL start up to `machine.durable().index.saturating_sub(keep).min(last)`
+    /// (upholding I8) so the witness's WAL and `sizes` / `compactable_bytes` stay bounded.
+    fn compact_witness(
+        &mut self,
+        keep: u64,
+        now: u64,
+        waker: &Waker,
+    ) -> Result<bool, ReplicaError> {
+        let (start, last) = self
+            .node
+            .store()
+            .log
+            .bounds()
+            .map_err(|e| self.fence(Cause::Core(hyper_raft::Error::Storage(e))))?;
+        let candidate = self.applied.index.saturating_sub(keep).min(last);
+        let moving = self.writes.iter().any(|w| w.start);
+        if candidate <= start.index || moving || !self.has_slot() || self.applied.index > last {
+            return Ok(false);
+        }
+        let configuration = self.node.store().configuration.clone();
+        let persisted = self
+            .machine
+            .install_configuration(self.applied, &configuration);
+        self.machine_did(persisted)?;
+        let durable = self.machine.durable().index;
+        let index = durable.saturating_sub(keep).min(last);
+        if index <= start.index {
+            return Ok(false);
+        }
+        let term = self
+            .node
+            .store()
+            .log
+            .term(index)
+            .map_err(|e| self.fence(Cause::Core(hyper_raft::Error::Storage(e))))?;
+        self.submit_compaction_start(index, term, 0, now, waker)
+    }
+
+    /// Submits a compaction's `Kind::Start` write moving the WAL start to `(index, term)`.
+    fn submit_compaction_start(
+        &mut self,
+        index: u64,
+        term: u64,
+        imaged: u64,
+        now: u64,
+        waker: &Waker,
+    ) -> Result<bool, ReplicaError> {
+        // The log is compacted only through what it states committed, stated with it.
+        let hard = (index > self.issued.commit).then_some(HardState {
+            commit: index,
+            ..self.issued
+        });
+        let write = Write {
+            start: Some(Point { index, term }),
+            hard_state: hard,
+            ..Write::default()
+        };
+        let submitted = self.node.store_mut().log.submit(&write, waker);
+        let state = self.submitted_state(submitted)?;
+        if let Some(hard) = hard {
+            self.issued = hard;
+        }
+        self.writes_made.starts = self.writes_made.starts.saturating_add(1);
+        self.writes.push_back(Out {
+            kind: Kind::Start(imaged),
+            state,
+            messages: Vec::new(),
+            tip: (0, 0),
+            commit: hard.map(|h| h.commit),
+            vote: false,
+            start: true,
+            submitted: now,
+        });
+        Ok(true)
     }
 
     /// Whether the log is due to be compacted by `rule` ([`Compaction`], Ongaro's thesis §5.1.2),
@@ -3020,7 +3072,8 @@ fn entries_of(entries: &[Entry], start: Option<Point>) -> Option<Entries<'_>> {
 
 /// Installs `snapshot` in the state machine, durably, before the write that moves the log's
 /// start to it (I8): its point. On a witness, skips `StateMachine::install` and retains no
-/// user-state snapshot while advancing `held.configuration` and the WAL start cleanly.
+/// user-state snapshot, persisting `(point, configuration)` via
+/// [`StateMachine::install_configuration`] before advancing the WAL start cleanly.
 fn install<L: LogStore, M: StateMachine>(
     held: &mut Held<L>,
     machine: &mut M,
@@ -3037,6 +3090,9 @@ fn install<L: LogStore, M: StateMachine>(
     };
     let configuration = metadata.conf_state.clone().unwrap_or_default();
     if witness {
+        machine
+            .install_configuration(point, &configuration)
+            .map_err(Cause::Machine)?;
         held.configuration = configuration;
         held.snapshot = None;
         return Ok(point);

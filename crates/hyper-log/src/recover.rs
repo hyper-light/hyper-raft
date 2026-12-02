@@ -234,7 +234,11 @@ impl<'a, F: BlockFile> Reader<'a, F> {
         let buf = if padded == block {
             first
         } else {
-            self.read_direct_buf(offset, padded)?
+            let full = self.read_direct_buf(offset, padded)?;
+            if !same_frame_header(full.as_slice(), first.as_slice()) {
+                return Ok(None);
+            }
+            full
         };
         if self.verify_frame(&header, buf.as_slice())? {
             Ok(Some((header, buf, padded)))
@@ -467,6 +471,17 @@ fn check_frame_mac(mac: &FrameMac, header: &FrameHeader, bytes: &[u8]) -> Result
     };
     let expected = crate::seal::frame_mac(mac, covered, header.records)?;
     crate::seal::same_mac(&expected, tag)
+}
+
+/// Whether two direct reads of a multi-block frame returned identical frame header bytes.
+fn same_frame_header(a: &[u8], b: &[u8]) -> bool {
+    let (Some(a), Some(b)) = (
+        a.get(..format::FRAME_HEADER_LEN),
+        b.get(..format::FRAME_HEADER_LEN),
+    ) else {
+        return false;
+    };
+    a == b
 }
 
 fn block_of(align: Alignment) -> Result<u64, LogError> {
@@ -1052,8 +1067,8 @@ fn replay_segment<F: BlockFile>(
                 )
             },
         )?;
-        let expects_more = (inc < last.incarnation && held == 0)
-            || (inc == last.incarnation && stop <= last.offset);
+        let expects_more =
+            inc < last.incarnation || (inc == last.incarnation && stop <= last.offset);
         if !invalid && expects_more && reader.retry_tail_direct(which, stop, end)?.is_some() {
             offset = stop;
             continue;
@@ -1121,30 +1136,20 @@ struct Frame {
     padded: u64,
 }
 
-/// Decodes a verified frame's payload, either strictly (default) or quarantining group-scoped
-/// records whose inner `entry_crc` failed while outer framing held.
-fn decode_frame_records(
-    payload: &[u8],
-    header: &FrameHeader,
-    quarantining: bool,
+/// Records a newly quarantined group if not already quarantined in the current live incarnation
+/// of that group.
+fn record_quarantined(
     quarantined: &mut Vec<QuarantinedGroup>,
-) -> Result<Vec<Owned>, LogError> {
-    if !quarantining {
-        return format::records(payload, header.records)
-            .ok_or(LogError::Damaged("a verified frame does not decode"));
+    bad: format::CorruptRecord,
+    frame_sequence: u64,
+) {
+    if !quarantined.iter().any(|q| q.group == bad.group) {
+        quarantined.push(QuarantinedGroup {
+            group: bad.group,
+            frame_sequence,
+            index: bad.index,
+        });
     }
-    let decoded = format::records_quarantining(payload, header.records)
-        .ok_or(LogError::Damaged("a verified frame does not decode"))?;
-    for bad in decoded.corrupt {
-        if !quarantined.iter().any(|q| q.group == bad.group) {
-            quarantined.push(QuarantinedGroup {
-                group: bad.group,
-                frame_sequence: header.sequence,
-                index: bad.index,
-            });
-        }
-    }
-    Ok(decoded.records)
 }
 
 /// Replays one verified frame. In a sealed log its key records are known first, in order, then
@@ -1162,13 +1167,20 @@ fn replay_frame(
     let payload = bytes
         .get(format::FRAME_HEADER_LEN..header.mac_at().unwrap_or(0))
         .ok_or(LogError::Damaged("a frame shorter than its header says"))?;
-    let mut records = decode_frame_records(payload, header, quarantining, &mut replay.quarantined)?;
     let base = at
         .offset
         .checked_add(FRAME_HEADER_BYTES)
         .ok_or(LogError::Damaged("an offset past u64"))?;
     let used = replay.used.entry(at.slot).or_insert(0);
     *used = used.saturating_add(at.padded);
+    if quarantining {
+        let mut steps = format::records_quarantining_in_order(payload, header.records)
+            .ok_or(LogError::Damaged("a verified frame does not decode"))?;
+        let tag = open_quarantined_steps(sealer, at.incarnation, base, &mut steps)?;
+        return replay_quarantining_steps(replay, at.slot, base, header.sequence, steps, tag);
+    }
+    let mut records = format::records(payload, header.records)
+        .ok_or(LogError::Damaged("a verified frame does not decode"))?;
     let tag = match sealer {
         Some(sealer) => {
             open_records(sealer, at.incarnation, base, &mut records)?;
@@ -1179,6 +1191,56 @@ fn replay_frame(
     replay_records(&mut replay.groups, at.slot, base, records, tag)
 }
 
+/// Opens a sealed frame's decoded records in exact order under per-group quarantine.
+fn open_quarantined_steps(
+    sealer: Option<&mut Sealer>,
+    incarnation: u64,
+    base: u64,
+    steps: &mut [Result<Owned, format::CorruptRecord>],
+) -> Result<usize, LogError> {
+    let Some(sealer) = sealer else {
+        return Ok(0);
+    };
+    for record in steps.iter_mut().flatten() {
+        open_record(sealer, incarnation, base, record)?;
+    }
+    Ok(format::TAG_LEN)
+}
+
+/// Opens one sealed record (a key record or a proposal).
+fn open_record(
+    sealer: &mut Sealer,
+    incarnation: u64,
+    base: u64,
+    record: &mut Owned,
+) -> Result<(), LogError> {
+    let offset = |at: usize, past: usize| {
+        u64::try_from(at.checked_add(past)?)
+            .ok()
+            .and_then(|at| base.checked_add(at))
+    };
+    match record {
+        Owned::Key { at, frame } => {
+            let from = offset(*at, 0).ok_or(LogError::Damaged("an offset past u64"))?;
+            sealer.found(incarnation, from, frame)?;
+        }
+        Owned::Proposal { group, proposal } => {
+            let from = offset(proposal.at, format::PROPOSAL_FIELDS_LEN)
+                .ok_or(LogError::Damaged("an offset past u64"))?;
+            proposal.bytes = sealer.open(
+                incarnation,
+                from,
+                *group,
+                proposal.index,
+                proposal.term,
+                &proposal.bytes,
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// A sealed frame's records made plain where the state keeps them: each key record's session known
 /// from its offset on, then each proposal opened.
 fn open_records(
@@ -1187,31 +1249,8 @@ fn open_records(
     base: u64,
     records: &mut [Owned],
 ) -> Result<(), LogError> {
-    let offset = |at: usize, past: usize| {
-        u64::try_from(at.checked_add(past)?)
-            .ok()
-            .and_then(|at| base.checked_add(at))
-    };
     for record in records.iter_mut() {
-        match record {
-            Owned::Key { at, frame } => {
-                let from = offset(*at, 0).ok_or(LogError::Damaged("an offset past u64"))?;
-                sealer.found(incarnation, from, frame)?;
-            }
-            Owned::Proposal { group, proposal } => {
-                let from = offset(proposal.at, format::PROPOSAL_FIELDS_LEN)
-                    .ok_or(LogError::Damaged("an offset past u64"))?;
-                proposal.bytes = sealer.open(
-                    incarnation,
-                    from,
-                    *group,
-                    proposal.index,
-                    proposal.term,
-                    &proposal.bytes,
-                )?;
-            }
-            _ => {}
-        }
+        open_record(sealer, incarnation, base, record)?;
     }
     Ok(())
 }
@@ -1744,65 +1783,109 @@ fn replay_records(
         })
     };
     for record in records {
-        match record {
-            Owned::Entries {
-                group,
-                first,
-                entries,
-            } => {
-                let g = groups.entry(group).or_default();
-                g.truncate(first);
-                let held = u64::try_from(entries.len()).unwrap_or(u64::MAX);
-                let last = first
-                    .checked_add(held)
-                    .and_then(|end| end.checked_sub(1))
-                    .ok_or(LogError::Damaged("an index past u64"))?;
-                insert(g, entries, &place, tag)?;
-                g.reach(last);
+        replay_record(groups, record, &place, tag)?;
+    }
+    Ok(())
+}
+
+/// Applies one frame's decoded records and skipped corrupt records in exact record order under
+/// per-group quarantine: a replayed [`Owned::Removed`] clears any prior quarantine for that group
+/// so a quarantined -> removed -> rebuilt group is never wiped or resurrected as damaged.
+fn replay_quarantining_steps(
+    replay: &mut Replay,
+    slot: u32,
+    base: u64,
+    frame_sequence: u64,
+    steps: Vec<Result<Owned, format::CorruptRecord>>,
+    tag: usize,
+) -> Result<(), LogError> {
+    let place = |at: usize| -> Result<Place, LogError> {
+        Ok(Place {
+            slot,
+            offset: u64::try_from(at)
+                .ok()
+                .and_then(|at| base.checked_add(at))
+                .ok_or(LogError::Damaged("an offset past u64"))?,
+        })
+    };
+    for step in steps {
+        match step {
+            Err(bad) => record_quarantined(&mut replay.quarantined, bad, frame_sequence),
+            Ok(Owned::Removed { group }) => {
+                replay.groups.remove(&group);
+                replay.quarantined.retain(|q| q.group != group);
             }
-            Owned::Relocated { group, entries, .. } => {
-                insert(groups.entry(group).or_default(), entries, &place, tag)?;
-            }
-            Owned::HardState { at, group, state } => {
-                groups.entry(group).or_default().hard = Some((state, place(at)?));
-            }
-            Owned::Start { at, group, start } => {
-                let g = groups.entry(group).or_default();
-                g.start = start;
-                g.start_at = Some(place(at)?);
-                let last = g.last.max(start.index);
-                g.reach(last);
-            }
-            // A sealed log's session key: what opens the records after it, not a group's piece.
-            Owned::Key { .. } => {}
-            Owned::Proposal { group, proposal } => {
-                groups.entry(group).or_default().proposals.insert(
-                    proposal.index,
-                    state::Proposal {
-                        term: proposal.term,
-                        place: place(proposal.at)?,
-                        bytes: proposal.bytes,
-                    },
-                );
-            }
-            Owned::Removed { group } => {
-                groups.remove(&group);
-            }
-            Owned::Uncertain { at, group, mark } => {
-                groups.entry(group).or_default().uncertain = Some((mark, place(at)?));
-            }
-            Owned::Released { at, group, through } => {
-                groups
-                    .entry(group)
-                    .or_default()
-                    .release(through, place(at)?);
-            }
-            Owned::Damaged { at, group } => {
-                *groups.entry(group).or_default() = Replayed {
-                    damaged: Some(place(at)?),
-                    ..Replayed::default()
-                };
-            }
+            Ok(record) => replay_record(&mut replay.groups, record, &place, tag)?,
+        }
+    }
+    Ok(())
+}
+
+/// Applies one decoded record to `groups`.
+fn replay_record(
+    groups: &mut HashMap<u128, Replayed>,
+    record: Owned,
+    place: &impl Fn(usize) -> Result<Place, LogError>,
+    tag: usize,
+) -> Result<(), LogError> {
+    match record {
+        Owned::Entries {
+            group,
+            first,
+            entries,
+        } => {
+            let g = groups.entry(group).or_default();
+            g.truncate(first);
+            let held = u64::try_from(entries.len()).unwrap_or(u64::MAX);
+            let last = first
+                .checked_add(held)
+                .and_then(|end| end.checked_sub(1))
+                .ok_or(LogError::Damaged("an index past u64"))?;
+            insert(g, entries, place, tag)?;
+            g.reach(last);
+        }
+        Owned::Relocated { group, entries, .. } => {
+            insert(groups.entry(group).or_default(), entries, place, tag)?;
+        }
+        Owned::HardState { at, group, state } => {
+            groups.entry(group).or_default().hard = Some((state, place(at)?));
+        }
+        Owned::Start { at, group, start } => {
+            let g = groups.entry(group).or_default();
+            g.start = start;
+            g.start_at = Some(place(at)?);
+            let last = g.last.max(start.index);
+            g.reach(last);
+        }
+        // A sealed log's session key: what opens the records after it, not a group's piece.
+        Owned::Key { .. } => {}
+        Owned::Proposal { group, proposal } => {
+            groups.entry(group).or_default().proposals.insert(
+                proposal.index,
+                state::Proposal {
+                    term: proposal.term,
+                    place: place(proposal.at)?,
+                    bytes: proposal.bytes,
+                },
+            );
+        }
+        Owned::Removed { group } => {
+            groups.remove(&group);
+        }
+        Owned::Uncertain { at, group, mark } => {
+            groups.entry(group).or_default().uncertain = Some((mark, place(at)?));
+        }
+        Owned::Released { at, group, through } => {
+            groups
+                .entry(group)
+                .or_default()
+                .release(through, place(at)?);
+        }
+        Owned::Damaged { at, group } => {
+            *groups.entry(group).or_default() = Replayed {
+                damaged: Some(place(at)?),
+                ..Replayed::default()
+            };
         }
     }
     Ok(())
@@ -1832,4 +1915,57 @@ fn insert(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intra_frame_removed_clears_only_prior_quarantine_for_that_group() {
+        let mut replay = Replay {
+            groups: HashMap::new(),
+            frames: 0,
+            used: HashMap::new(),
+            quarantined: Vec::new(),
+        };
+        // Corrupt(2) followed by Removed(2) in the same frame clears group 2 cleanly.
+        let steps_clear = vec![
+            Err(format::CorruptRecord { group: 2, index: 1 }),
+            Ok(Owned::Removed { group: 2 }),
+        ];
+        replay_quarantining_steps(&mut replay, 0, 0, 1, steps_clear, 0).unwrap();
+        assert!(replay.quarantined.is_empty());
+
+        // Removed(2) followed by Corrupt(2) in the same frame quarantines group 2.
+        let steps_keep = vec![
+            Ok(Owned::Removed { group: 2 }),
+            Err(format::CorruptRecord { group: 2, index: 3 }),
+        ];
+        replay_quarantining_steps(&mut replay, 0, 0, 2, steps_keep, 0).unwrap();
+        assert_eq!(
+            replay.quarantined,
+            vec![QuarantinedGroup {
+                group: 2,
+                frame_sequence: 2,
+                index: 3,
+            }]
+        );
+    }
+
+    #[test]
+    fn multi_block_direct_read_header_check_rejects_mismatch_and_short() {
+        let mut a = vec![0xabu8; format::FRAME_HEADER_LEN + 16];
+        let mut b = a.clone();
+        assert!(same_frame_header(&a, &b));
+        // Tail payload bytes outside header do not invalidate header comparison.
+        b[format::FRAME_HEADER_LEN] ^= 0xff;
+        assert!(same_frame_header(&a, &b));
+        // Mutating any header byte rejects.
+        b[0] ^= 0x01;
+        assert!(!same_frame_header(&a, &b));
+        // Short buffer rejects.
+        a.truncate(format::FRAME_HEADER_LEN - 1);
+        assert!(!same_frame_header(&a, &b));
+    }
 }

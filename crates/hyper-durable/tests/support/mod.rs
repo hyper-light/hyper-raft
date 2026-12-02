@@ -616,6 +616,13 @@ impl StateMachine for Kv {
         self.durable = self.now.clone();
         Ok(())
     }
+    fn install_configuration(&mut self, at: Point, configuration: &ConfState) -> Result<(), Fatal> {
+        self.now.applied = at;
+        self.now.configuration = configuration.clone();
+        self.durable.applied = at;
+        self.durable.configuration = configuration.clone();
+        Ok(())
+    }
     fn persist(&mut self) -> Result<(), Fatal> {
         if !self.volatile {
             self.durable = self.now.clone();

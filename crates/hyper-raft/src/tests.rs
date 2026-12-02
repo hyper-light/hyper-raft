@@ -5483,4 +5483,55 @@ fn witness_is_skipped_by_hand_over_and_hand_leadership_on() {
             .any(|m| m.to == 2 && m.msg_type == MessageType::MsgTimeoutNow),
         "hand_leadership_on should hand leadership to data voter 2"
     );
+
+    // 3) `left_no_quorum()` must NOT count a trusted witness as a `trusted_heir`: in a 4-voter
+    // cluster `[1, 2, 3 (witness), 4]` where data voters 2 and 4 are suspected (leaving `{1, 3}`
+    // without quorum and ONLY witness 3 trusted), the hand-over order must wait (`Arm::Unset`
+    // past `now_ns`) instead of firing immediately at `now_ns`.
+    let mut cfg4 = config(1);
+    cfg4.elections = crate::Elections::Suspicion;
+    let mut lead4 = RawNode::new(&cfg4, Memory::with_voters(&[1, 2, 3, 4])).unwrap();
+    lead4.campaign().unwrap();
+    let _ = drain(&mut lead4);
+    for from in [2u64, 3] {
+        lead4
+            .step(answer(MessageType::MsgRequestPreVoteResponse, from, 1, 1))
+            .unwrap();
+    }
+    let _ = drain(&mut lead4);
+    for from in [2u64, 3] {
+        lead4
+            .step(answer(MessageType::MsgRequestVoteResponse, from, 1, 1))
+            .unwrap();
+    }
+    assert_eq!(lead4.raft.state(), StateRole::Leader);
+    let _ = drain(&mut lead4);
+    lead4.set_witness(3, true).unwrap();
+    lead4
+        .set_timing(crate::Timing {
+            span: Duration::from_millis(10),
+            round: Duration::from_millis(5),
+            election: Duration::from_millis(20),
+        })
+        .unwrap();
+    let t0 = 1_000_000u64;
+    let _ = lead4.wake(t0).unwrap();
+    let _ = drain(&mut lead4);
+    lead4.suspect(2).unwrap();
+    lead4.suspect(4).unwrap();
+    // Because witness 3 is NOT a trusted_heir, waking immediately at `t0` must emit zero
+    // TimeoutNow orders and instead schedule the deferred round+draw wake past `t0`.
+    let _ = lead4.wake(t0).unwrap();
+    let next_wake = lead4.deadline();
+    let immediate = drain(&mut lead4);
+    assert!(
+        !immediate
+            .iter()
+            .any(|m| m.msg_type == MessageType::MsgTimeoutNow),
+        "trusted witness alone must not trigger immediate TimeoutNow at t0: {immediate:?}"
+    );
+    assert!(
+        next_wake.is_some_and(|w| w > t0),
+        "expected deferred wake past t0 when only witness is trusted, got {next_wake:?}"
+    );
 }

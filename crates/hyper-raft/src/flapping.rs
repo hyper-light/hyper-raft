@@ -151,6 +151,9 @@ impl FlappingDetector {
     /// consecutive term advances (including split-vote churn) or distinct leaders are each
     /// recorded in the bounded ring.
     pub fn observe(&mut self, now_ns: u64, term: u64, leader: NodeId) -> FlappingReport {
+        if term < self.last_term {
+            return self.report(now_ns);
+        }
         let term_advanced = term > self.last_term;
         let leader_switched = leader != 0
             && leader != self.last_leader
@@ -267,5 +270,25 @@ mod tests {
         assert!(!r.flapping);
         assert_eq!(r.transitions_in_window, 0);
         assert_eq!(r.total_transitions, 4);
+    }
+
+    #[test]
+    fn stale_lower_term_observation_is_ignored() {
+        let mut det =
+            FlappingDetector::from_election_span(Duration::from_millis(50), 4, 3).unwrap();
+        let r = det.observe(10 * MS, 5, 2);
+        assert_eq!(r.transitions_in_window, 1);
+        assert_eq!(r.total_transitions, 1);
+        assert_eq!(r.last_term, 5);
+        assert_eq!(r.last_leader, 2);
+
+        // Stale lower-term observation with a different leader must NOT record a transition or
+        // regress `last_leader` / `last_term`.
+        let stale = det.observe(15 * MS, 4, 1);
+        assert_eq!(stale.transitions_in_window, 1);
+        assert_eq!(stale.total_transitions, 1);
+        assert_eq!(stale.last_term, 5);
+        assert_eq!(stale.last_leader, 2);
+        assert!(!stale.flapping);
     }
 }

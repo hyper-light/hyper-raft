@@ -1093,8 +1093,9 @@ and `wire.rs` byte- and source-compatible:
   delay or throttling of elections.
 - **Quorum resignation and campaign hold (`Raft::resign_without_quorum`, `Raft::hold_campaigns`
   and matching `RawNode` methods):** allows an owner to step down a leader that lost quorum without
-  waiting for ticks, and holds campaigns across wakes and `MsgTimeoutNow` until released while
-  still permitting voting for other candidates.
+  waiting for ticks; `Raft::hold_campaigns` holds scheduled suspicion wakes until released while
+  still permitting voting for other candidates, and `Replica::hold_campaigns` additionally blocks
+  direct `campaign()` calls and `MsgTimeoutNow`.
 
 ## 4. The crates that follow
 

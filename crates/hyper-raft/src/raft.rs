@@ -2593,7 +2593,10 @@ impl<S: Storage> Raft<S> {
         let id = self.id;
         let configuration = self.tracker.configuration();
         let trusted_heir = self.tracker.iter().any(|(member, _)| {
-            member != id && configuration.votes(member) && !self.suspects(member)
+            member != id
+                && configuration.votes(member)
+                && !configuration.is_witness(member)
+                && !self.suspects(member)
         });
         let watch = self.watch_mut()?;
         if watch.order == Arm::Off {

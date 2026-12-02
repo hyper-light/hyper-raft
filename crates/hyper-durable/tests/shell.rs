@@ -3388,33 +3388,185 @@ fn two_data_voters_and_one_witness_survives_crash_never_elects_or_applies_witnes
     deliver(&mut rs, &[0, 1, 2]);
     assert_eq!(rs[2].applied().index, leader_applied);
     assert!(rs[2].machine().now.entries.is_empty());
-    assert_eq!(rs[2].machine().durable().index, 0);
+    assert_eq!(rs[2].machine().durable().index, leader_applied);
+    assert_eq!(rs[2].machine().images, 0);
     assert_eq!(
         hyper_raft::Storage::snapshot(rs[2].core().store(), 0, 1),
         Err(StorageError::SnapshotTemporarilyUnavailable)
     );
-    // Calling compact() on a witness is a safe no-op that never produces a snapshot.
+    // Witness is already at start == applied after snapshot install, so compact(0) is a no-op
+    // until new entries arrive; once new entries commit, witness compact(0) advances WAL start
+    // and drains compactable_bytes() with zero machine.image() or machine.apply() calls.
     assert!(!rs[2].compaction_due(Compaction { expansion: 0 }));
     assert!(!rs[2].compact(0, now(), waker()).unwrap());
+    rs[1]
+        .propose(Vec::new(), b"witness-compact-me".to_vec())
+        .unwrap();
+    deliver(&mut rs, &[0, 1, 2]);
+    assert!(rs[2].compactable_bytes() > 0);
+    assert!(rs[2].compact(0, now(), waker()).unwrap());
+    deliver(&mut rs, &[0, 1, 2]);
+    assert_eq!(rs[2].compactable_bytes(), 0);
+    assert_eq!(rs[2].machine().images, 0);
+    assert!(rs[2].machine().now.entries.is_empty());
     assert_eq!(
         hyper_raft::Storage::snapshot(rs[2].core().store(), 0, 1),
         Err(StorageError::SnapshotTemporarilyUnavailable)
     );
 
-    // 6) Reopen witness 3 from its compacted WAL (view.start.index > 0): must succeed cleanly
-    // without StartPastMachine.
+    // 6) Reopen witness 3 from its compacted WAL (view.start.index > 0) and durable witness
+    // metadata: must succeed cleanly with I8 enforced.
     let witness_log = rs[2].log().clone();
+    let witness_kv = rs[2].machine().crashed();
     assert!(witness_log.view().unwrap().start.index > 0);
     let mut reopen_settings = settings(3, 3);
     reopen_settings.core.witness = true;
+    let reopened = Replica::open(&reopen_settings, witness_log, witness_kv, Unbounded).unwrap();
+    assert!(reopened.is_witness());
+    assert!(!reopened.core().raft.promotable());
+    assert_eq!(reopened.applied().index, rs[2].applied().index);
+    assert!(reopened.machine().now.entries.is_empty());
+}
+
+/// Witness `ConfChange` + leader compaction + `MsgSnapshot` install + reopen preserves the
+/// updated `ConfState` (`[1, 3, 4]`, NOT stale `[1, 2, 3]`) with zero `StateMachine::apply` or
+/// `StateMachine::image` calls, and a witness `StateMachine` that omits `install_configuration`
+/// fails closed safely before advancing WAL start.
+#[test]
+fn witness_conf_change_snapshot_and_compact_reopen_preserve_configuration() {
+    let make = |id: u64, is_witness: bool, conf: ConfState| -> Sim {
+        let mut s = settings(id, 4);
+        s.core.witness = is_witness;
+        let mut r = Replica::open(&s, SimStore::new(4), Kv::new(conf, false), Unbounded).unwrap();
+        if !is_witness {
+            r.set_peer_witness(3, true).unwrap();
+        }
+        r
+    };
+    let deliver = |rs: &mut [Sim], live: &[usize]| {
+        for _ in 0..2_000 {
+            let mut sent = Vec::new();
+            for &i in live {
+                sent.append(&mut pump(&mut rs[i]).messages);
+            }
+            if sent.is_empty() {
+                return;
+            }
+            for m in sent {
+                let to = usize::try_from(m.to).unwrap() - 1;
+                if live.contains(&to) {
+                    let _ = rs[to].step(m);
+                }
+            }
+        }
+        panic!("cluster with live {live:?} never rested");
+    };
+    let initial = voters(&[1, 2, 3]);
+    let mut rs = vec![
+        make(1, false, initial.clone()),
+        make(2, false, initial.clone()),
+        make(3, true, initial.clone()),
+        make(4, false, initial.clone()),
+    ];
+    // Elect data voter 1 among [1, 2, 3].
+    rs[0].campaign().unwrap();
+    deliver(&mut rs, &[0, 1, 2]);
+    assert!(rs[0].is_leader());
+
+    // Take witness 3 offline; transition membership [1, 2, 3] -> [1, 2, 3, 4] -> [1, 3, 4] on
+    // [1, 2, 4] (quorum 2/3 for [1, 2, 3] and 3/4 for [1, 2, 3, 4]).
+    rs[0]
+        .change(Vec::new(), &change(ConfChangeType::AddNode, 4))
+        .unwrap();
+    deliver(&mut rs, &[0, 1, 3]);
+    rs[0]
+        .change(Vec::new(), &change(ConfChangeType::RemoveNode, 2))
+        .unwrap();
+    deliver(&mut rs, &[0, 1, 3]);
+    for i in 0..4u64 {
+        rs[0]
+            .propose(Vec::new(), format!("after-reconf-{i}").into_bytes())
+            .unwrap();
+        deliver(&mut rs, &[0, 3]);
+    }
+    // Leader 1 compacts past the ConfChange so reconnecting witness 3 receives MsgSnapshot.
+    assert!(rs[0].compact(0, now(), waker()).unwrap());
+    deliver(&mut rs, &[0, 3]);
+    let expected_conf = voters(&[1, 3, 4]);
+    assert!(support::same_configuration(
+        rs[0].configuration(),
+        &expected_conf
+    ));
+    let snap_index = rs[0].applied().index;
+
+    // Reconnect witness 3: receives MsgSnapshot carrying [1, 3, 4].
+    rs[0].restarted(3).unwrap();
+    deliver(&mut rs, &[0, 2, 3]);
+    assert_eq!(rs[2].applied().index, snap_index);
+    assert!(support::same_configuration(
+        rs[2].configuration(),
+        &expected_conf
+    ));
+    assert!(
+        rs[2].machine().now.entries.is_empty(),
+        "witness must never call StateMachine::apply"
+    );
+    assert_eq!(rs[2].machine().images, 0);
+
+    // Crash & reopen witness 3: MUST restore [1, 3, 4], NOT stale [1, 2, 3]!
+    let mut reopen_settings = settings(3, 4);
+    reopen_settings.core.witness = true;
     let reopened = Replica::open(
         &reopen_settings,
-        witness_log,
-        Kv::new(voters(&[1, 2, 3]), false),
+        rs[2].log().clone(),
+        rs[2].machine().crashed(),
         Unbounded,
     )
     .unwrap();
-    assert!(reopened.is_witness());
-    assert!(!reopened.core().raft.promotable());
-    assert!(reopened.applied().index > 0);
+    assert!(
+        support::same_configuration(reopened.configuration(), &expected_conf),
+        "reopened witness must preserve [1, 3, 4], got {:?}",
+        reopened.configuration()
+    );
+    assert_eq!(reopened.applied().index, snap_index);
+    assert!(reopened.machine().now.entries.is_empty());
+
+    // Commit more entries with reopened witness 3, then run witness compact(0) and reopen again:
+    // compactable_bytes() drains to 0, WAL start advances, zero machine.image()/apply(), and
+    // reopened witness still holds [1, 3, 4].
+    rs[2] = reopened;
+    for i in 0..4u64 {
+        rs[0]
+            .propose(Vec::new(), format!("post-reopen-{i}").into_bytes())
+            .unwrap();
+        deliver(&mut rs, &[0, 2, 3]);
+    }
+    let start_before = rs[2].log().view().unwrap().start.index;
+    assert!(rs[2].compactable_bytes() > 0);
+    assert!(rs[2].compact(0, now(), waker()).unwrap());
+    deliver(&mut rs, &[0, 2, 3]);
+    assert_eq!(rs[2].compactable_bytes(), 0);
+    assert!(rs[2].log().view().unwrap().start.index > start_before);
+    assert_eq!(rs[2].machine().images, 0);
+    assert!(rs[2].machine().now.entries.is_empty());
+    let reopened_again = Replica::open(
+        &reopen_settings,
+        rs[2].log().clone(),
+        rs[2].machine().crashed(),
+        Unbounded,
+    )
+    .unwrap();
+    assert!(support::same_configuration(
+        reopened_again.configuration(),
+        &expected_conf
+    ));
+    assert_eq!(reopened_again.applied().index, rs[2].applied().index);
+    assert!(reopened_again.machine().now.entries.is_empty());
+
+    // Default `StateMachine::install_configuration` fails closed safely on a witness.
+    let mut boom = Boom(Kv::new(initial, false));
+    assert!(
+        boom.install_configuration(Point { index: 1, term: 1 }, &expected_conf)
+            .is_err()
+    );
 }

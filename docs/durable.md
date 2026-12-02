@@ -1684,10 +1684,16 @@ Tests (`crates/hyper-durable/tests`):
   `pending_request_snapshot == 0 && next_index <= start`, requiring zero post-reopen proposals or
   ticks (`tests/shell.rs`).
 - **`Witness` shell integration (`Replica::{is_witness, is_peer_witness, set_witness,
-  set_peer_witness}`):** mirrors `Config::witness` and peer witness marks (`docs/raft.md` §3.8),
-  persists full Raft WAL entries and advances `applied()`, skips `StateMachine::apply` on all
-  normal entries, skips local state-machine snapshot imaging on `compact()`, and reopens cleanly
-  past compacted WAL starts without requiring user-state snapshots.
+  set_peer_witness}`, `StateMachine::install_configuration`):** mirrors `Config::witness` and peer
+  witness marks (`docs/raft.md` §3.8), persists full Raft WAL entries and advances `applied()`,
+  skips `StateMachine::apply` on all normal entries, and never calls `StateMachine::image` or
+  retains user-state snapshots. Before advancing a witness's WAL start (either on `MsgSnapshot`
+  install or via `Replica::compact`), the shell persists `(point, configuration)` through the
+  defaulted `StateMachine::install_configuration` method (which fails closed by default so a
+  witness never silently loses membership state), allowing `Replica::compact` to advance a
+  witness's WAL start and drain `compactable_bytes()` / `sizes` while upholding I8 (`repair_at_open`
+  runs uniformly for witnesses and data voters so reopen always restores the exact durable
+  `ConfState`).
 - **Partition-safe eviction and quorum-cliff guard (`src/quorum_guard.rs`):** pure sans-io,
   zero-allocation `EvictionLimiter` (`EvictionBudget::from_span`,
   `EvictionDecision::{Allow, FrozenSystemic, FrozenBudget}`, scaled GCRA rate limiting and

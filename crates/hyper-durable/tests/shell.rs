@@ -1698,6 +1698,110 @@ fn refused(r: &mut Sim, append: &Message) -> Message {
         .expect("a snapshot for the learner")
 }
 
+/// CP-T3.2. Without ticks, a waiting peer gets its image on durable compaction alone.
+#[test]
+fn durable_compaction_serves_only_outstanding_snapshot_requests_it_covers()
+-> Result<(), ReplicaError> {
+    let mut leader = sole(1, Unbounded, |_| {});
+    for peer in [2, 3, 4] {
+        leader.change(Vec::new(), &change(ConfChangeType::AddLearnerNode, peer))?;
+        pump(&mut leader);
+    }
+    let at = leader.applied().index;
+    for (peer, requested) in [(2, at), (3, at.saturating_add(2))] {
+        leader.step(Message {
+            msg_type: MessageType::MsgAppendResponse,
+            from: peer,
+            to: 1,
+            term: leader.term(),
+            index: at,
+            reject: true,
+            request_snapshot: requested,
+            ..Message::default()
+        })?;
+    }
+    let snapshots = |out: Output<_>| {
+        out.messages
+            .into_iter()
+            .filter(|m| m.msg_type == MessageType::MsgSnapshot)
+            .map(|m| {
+                (
+                    m.to,
+                    m.snapshot.as_deref().map(hyper_raft::proto::snapshot_index),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(snapshots(pump(&mut leader)).is_empty());
+    assert!(leader.compact(0, now(), waker())?);
+    assert_eq!(snapshots(pump(&mut leader)), [(2, Some(at))]);
+    // Peer 2's first snapshot is still in flight, and peer 3's request is
+    // still ahead of this next image. Peer 4 has never requested one.
+    leader.propose(Vec::new(), b"again".to_vec())?;
+    pump(&mut leader);
+    assert!(leader.compact(0, now(), waker())?);
+    assert!(snapshots(pump(&mut leader)).is_empty());
+    // The transport reports no success. The follower confirms the first
+    // image after "again" is compacted, then confirms the newer image.
+    for index in [at, leader.applied().index] {
+        leader.step(Message {
+            msg_type: MessageType::MsgAppendResponse,
+            from: 2,
+            to: 1,
+            term: leader.term(),
+            index,
+            ..Message::default()
+        })?;
+        let sent = snapshots(pump(&mut leader));
+        if index == at {
+            assert_eq!(sent, [(2, Some(leader.applied().index))]);
+        } else {
+            assert!(sent.is_empty(), "a confirmed image was reissued: {sent:?}");
+        }
+    }
+    // A peer can request repair at an index it previously matched. Only an
+    // acknowledgment through the image can release the next ordinary append.
+    let matched = leader.applied().index;
+    leader.step(Message {
+        msg_type: MessageType::MsgAppendResponse,
+        from: 2,
+        to: 1,
+        term: leader.term(),
+        index: matched,
+        reject: true,
+        request_snapshot: matched,
+        ..Message::default()
+    })?;
+    assert_eq!(snapshots(pump(&mut leader)), [(2, Some(matched))]);
+    leader.step(Message {
+        msg_type: MessageType::MsgAppendResponse,
+        from: 2,
+        to: 1,
+        term: leader.term(),
+        index: matched.saturating_sub(1),
+        ..Message::default()
+    })?;
+    leader.propose(Vec::new(), b"next".to_vec())?;
+    let appends_next = |out: Output<_>| {
+        out.messages.iter().any(|m| {
+            m.to == 2
+                && m.msg_type == MessageType::MsgAppend
+                && m.entries.iter().any(|e| e.data == b"next")
+        })
+    };
+    assert!(!appends_next(pump(&mut leader)));
+    leader.step(Message {
+        msg_type: MessageType::MsgAppendResponse,
+        from: 2,
+        to: 1,
+        term: leader.term(),
+        index: matched,
+        ..Message::default()
+    })?;
+    assert!(appends_next(pump(&mut leader)));
+    Ok(())
+}
+
 /// A machine that keeps its owner's checkpoints images the latest, behind what it applied
 /// (focal's): the snapshot a member behind the log's start is sent carries the configuration the
 /// group held at the image's point, never one applied since (Ongaro and Ousterhout 2014, §7). A
@@ -2836,4 +2940,181 @@ fn resign_without_quorum_steps_down_only_when_majority_is_suspected() {
     assert!(!rs[0].is_leader());
     assert_eq!(rs[0].term(), term);
     assert_eq!(rs[0].leader(), 0);
+}
+
+/// `Replica::hold_campaigns(true)` blocks direct `campaign()`, refuses `MsgTimeoutNow` leadership
+/// transfer, stays in effect across `drive()` / `wake()` even when the leader is suspected and
+/// election timing has elapsed, still lets the member vote for another candidate, and resumes once
+/// released with `hold_campaigns(false)`.
+#[test]
+fn hold_campaigns_blocks_wake_and_timeout_now_until_released() {
+    let mut rs = trio();
+    rs[0].campaign().unwrap();
+    carry(&mut rs);
+    assert!(rs[0].is_leader());
+    let term = rs[0].term();
+
+    rs[1]
+        .set_timing(hyper_raft::Timing {
+            span: std::time::Duration::from_millis(1),
+            round: std::time::Duration::from_millis(1),
+            election: std::time::Duration::from_millis(2),
+        })
+        .unwrap();
+    rs[1].hold_campaigns(true).unwrap();
+
+    // Direct campaign and leadership transfer (MsgTimeoutNow) are both refused while held.
+    assert_eq!(
+        rs[1].campaign(),
+        Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable))
+    );
+    assert_eq!(
+        rs[1].step(Message {
+            msg_type: MessageType::MsgTimeoutNow,
+            from: 1,
+            to: 2,
+            term,
+            ..Message::default()
+        }),
+        Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable))
+    );
+
+    // Suspecting the leader and driving across wakes far past the election span must not campaign.
+    rs[1].suspect(1).unwrap();
+    let mut out = Output::default();
+    for t in [1_000_000u64, 5_000_000, 50_000_000, 500_000_000] {
+        out.clear();
+        rs[1].drive(t, waker(), &mut out).unwrap();
+        while rs[1].log_mut().make_durable() {}
+        assert!(
+            !out.messages.iter().any(|m| matches!(
+                m.msg_type,
+                MessageType::MsgRequestPreVote | MessageType::MsgRequestVote
+            )),
+            "held follower campaigned at t={t}: {:?}",
+            out.messages
+        );
+    }
+
+    // While held, node 2 can still vote for candidate 3 when leader 1 is suspected.
+    rs[2].suspect(1).unwrap();
+    rs[2].campaign().unwrap();
+    carry(&mut rs);
+    assert!(rs[2].is_leader(), "node 3 won with held node 2's vote");
+    assert!(!rs[1].is_leader());
+
+    // Releasing the hold allows MsgTimeoutNow and campaign() again.
+    rs[1].hold_campaigns(false).unwrap();
+    let new_term = rs[2].term();
+    rs[1]
+        .step(Message {
+            msg_type: MessageType::MsgTimeoutNow,
+            from: 3,
+            to: 2,
+            term: new_term,
+            ..Message::default()
+        })
+        .unwrap();
+    carry(&mut rs);
+    assert!(rs[1].is_leader(), "node 2 took leadership once released");
+}
+
+/// Opens an unmeasured `Elections::Suspicion` leader with learner 2 already in its configuration,
+/// compacts its log, restarts it cleanly (holding no prepared snapshot per Amphora §7.6), and
+/// elects it with zero post-reopen proposals or ticks. Returns `(leader, compacted_point, probe)`.
+fn reopen_compacted_suspicion_leader_with_learner() -> (Sim, Point, Message) {
+    let mut r = sole(1, Unbounded, |_| {});
+    r.change(Vec::new(), &change(ConfChangeType::AddLearnerNode, 2))
+        .unwrap();
+    pump(&mut r);
+    for data in [b"a", b"b", b"c"] {
+        r.propose(Vec::new(), data.to_vec()).unwrap();
+    }
+    pump(&mut r);
+    assert!(r.compact(0, now(), waker()).unwrap());
+    pump(&mut r);
+    let compacted = r.applied();
+    r.machine_mut().persist().unwrap();
+    let disk = r.log_mut().disk.clone();
+    let mut machine = r.into_machine();
+    machine.images = 0;
+
+    let mut reopened: Sim = Replica::open(
+        &settings(1, 7),
+        SimStore::from_disk(disk, 1),
+        machine,
+        Unbounded,
+    )
+    .unwrap();
+    assert_eq!(reopened.machine().images, 0, "opening makes no image");
+    reopened.campaign().unwrap();
+    let probe = pump(&mut reopened)
+        .messages
+        .into_iter()
+        .find(|m| m.to == 2 && m.msg_type == MessageType::MsgAppend)
+        .expect("initial append probe to learner 2");
+    assert!(reopened.is_leader());
+    assert_eq!(
+        reopened.machine().images,
+        0,
+        "idle leader keeps lazy imaging until a snapshot is needed"
+    );
+    (reopened, compacted, probe)
+}
+
+/// Amphora §7.6 + CP-T3.2: an unmeasured `Elections::Suspicion` quiet restarted compacted leader
+/// immediately emits `MsgSnapshot` on an explicit `request_snapshot` (`pending_request_snapshot != 0`)
+/// with zero post-reopen proposals or ticks.
+#[test]
+fn quiet_reopened_compacted_leader_serves_explicit_request_snapshot_without_proposals_or_ticks() {
+    let (mut leader, compacted, probe) = reopen_compacted_suspicion_leader_with_learner();
+    leader
+        .step(Message {
+            msg_type: MessageType::MsgAppendResponse,
+            from: 2,
+            to: 1,
+            term: probe.term,
+            index: compacted.index,
+            reject: true,
+            request_snapshot: compacted.index,
+            ..Message::default()
+        })
+        .unwrap();
+    let sent = pump(&mut leader)
+        .messages
+        .into_iter()
+        .find(|m| m.to == 2 && m.msg_type == MessageType::MsgSnapshot)
+        .expect("MsgSnapshot immediately emitted with zero proposals or ticks");
+    assert_eq!(leader.machine().images, 1, "one lazy image prepared");
+    let metadata = sent.snapshot.unwrap().metadata.unwrap();
+    assert!(metadata.index >= compacted.index);
+}
+
+/// Amphora §7.6 + CP-T3.2: an unmeasured `Elections::Suspicion` quiet restarted compacted leader
+/// immediately emits `MsgSnapshot` to a lagging learner (`pending_request_snapshot == 0` and
+/// `next_index <= start`) with zero post-reopen proposals or ticks.
+#[test]
+fn quiet_reopened_compacted_leader_serves_lagging_learner_without_proposals_or_ticks() {
+    let (mut leader, compacted, probe) = reopen_compacted_suspicion_leader_with_learner();
+    leader
+        .step(Message {
+            msg_type: MessageType::MsgAppendResponse,
+            from: 2,
+            to: 1,
+            term: probe.term,
+            index: probe.index,
+            reject: true,
+            reject_hint: 0,
+            request_snapshot: 0,
+            ..Message::default()
+        })
+        .unwrap();
+    let sent = pump(&mut leader)
+        .messages
+        .into_iter()
+        .find(|m| m.to == 2 && m.msg_type == MessageType::MsgSnapshot)
+        .expect("MsgSnapshot immediately emitted for lagging learner with zero proposals or ticks");
+    assert_eq!(leader.machine().images, 1, "one lazy image prepared");
+    let metadata = sent.snapshot.unwrap().metadata.unwrap();
+    assert!(metadata.index >= compacted.index);
 }

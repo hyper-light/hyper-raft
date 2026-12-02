@@ -341,6 +341,7 @@ pub struct Replica<L: LogStore, M: StateMachine, B: Budget = Unbounded> {
     quiet: Duration,
     writes: VecDeque<Out>,
     stall: Option<Stall>,
+    owner_holds_campaigns: bool,
     /// The hard state of the last write submitted, or what the log held at open.
     issued: HardState,
     /// The commit the durable writes stated.
@@ -477,6 +478,25 @@ fn answers(message: &Message) -> bool {
     )
 }
 
+/// Whether a prepared snapshot at `offered` satisfies a peer's snapshot need: an explicit request
+/// (`pending_request != 0 && pending_request <= offered`), or — when `lag_start` is `Some(start)`
+/// — a lagging peer behind the compacted log's start (`pending_request == 0 && next_index <= start`
+/// with `offered >= start`).
+const fn snapshot_satisfies(
+    pending_request: u64,
+    next_index: u64,
+    offered: u64,
+    lag_start: Option<u64>,
+) -> bool {
+    if pending_request != 0 {
+        return pending_request <= offered;
+    }
+    match lag_start {
+        Some(start) => next_index <= start && offered >= start,
+        None => false,
+    }
+}
+
 /// Every member a configuration names.
 fn names(configuration: &ConfState, member: u64) -> bool {
     [
@@ -537,6 +557,7 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             quiet: settings.quiet,
             writes,
             stall: None,
+            owner_holds_campaigns: false,
             issued: view.hard_state,
             logged_commit: view.hard_state.commit,
             applied: durable,
@@ -1138,11 +1159,22 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         if self.node.raft.config().elections == Elections::Ticks {
             return Ok(());
         }
-        let held = self.stall.is_some();
+        let held = self.stall.is_some() || self.owner_holds_campaigns;
         let told = self.node.hold_campaigns(held);
         self.must(told)?;
         let woken = self.node.wake(now);
         self.must(woken).map(drop)
+    }
+
+    /// Hold this node's own campaigns while its owner lacks a measurement for the
+    /// current electorate or cannot execute locally. It can still vote for another member.
+    pub fn hold_campaigns(&mut self, held: bool) -> Result<(), ReplicaError> {
+        self.guarded(|r| {
+            let set = r.node.hold_campaigns(held || r.stall.is_some());
+            r.heard(set)?;
+            r.owner_holds_campaigns = held;
+            Ok(())
+        })
     }
 
     /// A message from the network, bound to its authenticated sender by the transport. One the
@@ -1153,6 +1185,9 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// CP-T2.2, the liveness harness's `judged_apart_no_hand_over_while_every_other_disk_is_slow`).
     pub fn step(&mut self, message: Message) -> Result<(), ReplicaError> {
         self.guarded(|r| {
+            if r.owner_holds_campaigns && message.msg_type == MessageType::MsgTimeoutNow {
+                return Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable));
+            }
             r.takes()?;
             if !r.takes_without_room(&message) {
                 r.reserve(bytes(proto::message_bytes(&message)))?;
@@ -1175,6 +1210,9 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// member's log may lack keeps it from leading (`docs/durable.md` §5).
     pub fn campaign(&mut self) -> Result<(), ReplicaError> {
         self.guarded(|r| {
+            if r.owner_holds_campaigns {
+                return Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable));
+            }
             r.takes()?;
             match r.node.campaign() {
                 Err(hyper_raft::Error::Lost) => Err(ReplicaError::Marked),
@@ -1619,8 +1657,8 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
                 r.take_light(out)?;
                 r.quiet_commit(now, waker)?;
                 r.stream_catch_up(waker, out)?;
+                r.prepare_asked(out)?;
             }
-            r.prepare_asked()?;
             r.release_reads(out);
             r.keep();
             r.settle();
@@ -1755,6 +1793,9 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
                 if let Some(stall) = self.stall.as_mut() {
                     stall.freed = true;
                 }
+                // CP-T3.2. A peer may have requested an image before one existed.
+                // A durable compaction can satisfy that request even on a quiet group.
+                self.serve_snapshot_waiters(None, out)?;
             }
             return self.tell_durable_commit();
         };
@@ -2607,20 +2648,83 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         Ok(imaged)
     }
 
+    /// Serves waiting peers whose snapshot need is satisfied by the currently prepared snapshot:
+    /// on durable compaction (`lag_start: None`), only peers with a covered
+    /// `pending_request_snapshot`; on lazy preparation after reopen (`lag_start: Some(start)`),
+    /// lagging peers with `next_index <= start` as well (Amphora §7.6 / CP-T3.2).
+    fn serve_snapshot_waiters(
+        &mut self,
+        lag_start: Option<u64>,
+        out: &mut Output<M::Answer>,
+    ) -> Result<(), ReplicaError> {
+        if !self.is_leader() || self.stall.is_some() {
+            return Ok(());
+        }
+        let offered = self
+            .node
+            .store()
+            .snapshot
+            .as_ref()
+            .map_or(0, proto::snapshot_index);
+        let id = self.id();
+        self.waiting.clear();
+        self.waiting
+            .extend(self.node.raft.tracker().iter().filter_map(|(peer, p)| {
+                (peer != id
+                    && p.state != ProgressState::Snapshot
+                    && snapshot_satisfies(
+                        p.pending_request_snapshot,
+                        p.next_index,
+                        offered,
+                        lag_start,
+                    ))
+                .then_some(peer)
+            }));
+        if self.waiting.is_empty() {
+            return Ok(());
+        }
+        let sent = self
+            .waiting
+            .iter()
+            .try_for_each(|&peer| self.node.send_append(peer));
+        self.must(sent)?;
+        let messages = self.node.messages_now();
+        self.emit(messages, out);
+        Ok(())
+    }
+
+    /// Whether any active peer of this leader needs a snapshot from a compacted log starting at
+    /// `start` (explicit `pending_request_snapshot` or lagging `next_index <= start`).
+    fn any_peer_needs_snapshot(&self, start: u64) -> bool {
+        let id = self.id();
+        self.node.raft.tracker().iter().any(|(peer, p)| {
+            peer != id
+                && p.recent_active
+                && p.state != ProgressState::Snapshot
+                && (p.pending_request_snapshot != 0 || p.next_index <= start)
+        })
+    }
+
     /// Prepares the snapshot the core asked for while none was prepared: a member that opened on
-    /// a compacted log holds none until then, and the core asks again once it is ready (its
-    /// `SnapshotTemporarilyUnavailable`). A log never compacted holds every entry a member lacks.
-    fn prepare_asked(&mut self) -> Result<(), ReplicaError> {
+    /// a compacted log holds none until then (Amphora §7.6). Once prepared on a leader, serves
+    /// waiting peers immediately so quiet suspicion-elected groups never deadlock waiting for a
+    /// tick or proposal. A log never compacted holds every entry a member lacks.
+    fn prepare_asked(&mut self, out: &mut Output<M::Answer>) -> Result<(), ReplicaError> {
         let store = self.node.store();
-        if !store.asked.replace(false) || store.snapshot.is_some() {
+        let asked = store.asked.replace(false);
+        if store.snapshot.is_some() {
             return Ok(());
         }
         let start = store.log.bounds().map(|(start, _)| start.index);
         let start = start.map_err(|e| self.fence(Cause::Core(hyper_raft::Error::Storage(e))))?;
-        if start > 0 {
-            self.prepare()?;
+        if start == 0 {
+            return Ok(());
         }
-        Ok(())
+        if !asked && !(self.is_leader() && self.any_peer_needs_snapshot(start)) {
+            return Ok(());
+        }
+        self.prepare()?;
+        self.serve_snapshot_waiters(Some(start), out)
     }
 
     /// Makes the state machine's applied state durable and lets the log free what is before it,

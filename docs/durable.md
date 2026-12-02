@@ -872,7 +872,8 @@ the member opened with, as its machine states it without making it (`StateMachin
 so that a group formed holding state, as a range split from another is, is weighed against that
 state and not against nothing. A log compacted before the open serves a lagging member only by
 snapshot, and the shell prepares it the first time the core asks for one (`Replica::prepare_asked`,
-the core asking again once it is ready): opening never images the whole state machine, which for a
+which on an unstalled leader serves waiting peers immediately so a quiet suspicion-elected group
+never waits for a tick or proposal): opening never images the whole state machine, which for a
 database of 10 GiB took 10 GiB of memory and its full read (Amphora's audit §7.6). A machine that
 keeps no image is never due.
 

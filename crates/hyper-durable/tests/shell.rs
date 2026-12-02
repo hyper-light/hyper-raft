@@ -3119,12 +3119,10 @@ fn quiet_reopened_compacted_leader_serves_lagging_learner_without_proposals_or_t
     assert!(metadata.index >= compacted.index);
 }
 
-/// P1 regression: a quiet `Elections::Suspicion` leader stalled on `Fault::Room` with a pending
-/// explicit `request_snapshot` must serve `MsgSnapshot` as soon as stall-recovery `compact()`
-/// becomes durable and `make_again()` clears the stall, with zero extra proposals or ticks.
-#[test]
-fn stall_recovery_compaction_serves_pending_request_snapshot_without_proposals_or_ticks() {
-    let mut leader = sole(2, Unbounded, |_| {});
+/// Sets up a quiet `Elections::Suspicion` leader with `skip_bcast_commit = true`, a pending
+/// explicit `request_snapshot` from learner 2, and a `Fault::Room` stall ready for compaction.
+fn stalled_leader_with_pending_request_snapshot() -> (Sim, u64) {
+    let mut leader = sole(2, Unbounded, |s| s.core.skip_bcast_commit = true);
     leader
         .change(Vec::new(), &change(ConfChangeType::AddLearnerNode, 2))
         .unwrap();
@@ -3166,18 +3164,63 @@ fn stall_recovery_compaction_serves_pending_request_snapshot_without_proposals_o
     out.clear();
     leader.drive(now(), waker(), &mut out).unwrap();
     assert!(leader.is_stalled());
+    (leader, at)
+}
 
-    // Recover room via compaction while stalled; zero extra proposals or ticks after.
+/// P1 regression: a quiet `Elections::Suspicion` leader (`skip_bcast_commit = true`) stalled on
+/// `Fault::Room` with a pending explicit `request_snapshot` must emit no Raft messages while
+/// stalled even after `Kind::Start` completes, and must emit `MsgSnapshot` on the exact `drive()`
+/// that clears the stall (before the retried `Ready` is made durable), for both delayed and
+/// immediate unstall, with zero extra proposals or ticks.
+#[test]
+fn stall_recovery_compaction_serves_pending_request_snapshot_without_proposals_or_ticks() {
+    // 1) Delayed unstall: `Kind::Start` completes while the log still reports full, then room
+    // opens on the next `drive()`.
+    let (mut leader, at) = stalled_leader_with_pending_request_snapshot();
     leader.log_mut().refuse = None;
     leader.log_mut().full = false;
     assert!(leader.compact(0, now(), waker()).unwrap());
-    let sent = pump(&mut leader)
-        .messages
-        .into_iter()
-        .find(|m| m.to == 2 && m.msg_type == MessageType::MsgSnapshot)
-        .expect("MsgSnapshot emitted once stall-recovery compaction clears the stall");
+    leader.log_mut().full = true;
+    assert!(leader.log_mut().make_durable());
+    let mut out = Output::default();
+    leader.drive(now(), waker(), &mut out).unwrap();
+    assert!(leader.is_stalled(), "still stalled while log reports full");
+    assert!(
+        out.messages.is_empty(),
+        "stalled leader must emit no Raft messages"
+    );
+
+    // Room opens: this single `drive()` clears the stall and immediately serves `MsgSnapshot`
+    // before the retried `Ready` becomes durable.
+    leader.log_mut().full = false;
+    out.clear();
+    leader.drive(now(), waker(), &mut out).unwrap();
     assert!(!leader.is_stalled());
-    let metadata = sent.snapshot.unwrap().metadata.unwrap();
+    let sent = out
+        .messages
+        .iter()
+        .find(|m| m.to == 2 && m.msg_type == MessageType::MsgSnapshot)
+        .expect("MsgSnapshot emitted on the exact drive() that cleared the stall");
+    let metadata = sent.snapshot.as_ref().unwrap().metadata.as_ref().unwrap();
+    assert!(metadata.index >= at);
+
+    // 2) Immediate unstall: room is open when `Kind::Start` completes, so the same `drive()`
+    // answers `Kind::Start`, clears the stall via `make_again()`, and serves `MsgSnapshot` before
+    // the retried `Ready` becomes durable.
+    let (mut leader, at) = stalled_leader_with_pending_request_snapshot();
+    leader.log_mut().refuse = None;
+    leader.log_mut().full = false;
+    assert!(leader.compact(0, now(), waker()).unwrap());
+    assert!(leader.log_mut().make_durable());
+    let mut out = Output::default();
+    leader.drive(now(), waker(), &mut out).unwrap();
+    assert!(!leader.is_stalled());
+    let sent = out
+        .messages
+        .iter()
+        .find(|m| m.to == 2 && m.msg_type == MessageType::MsgSnapshot)
+        .expect("MsgSnapshot emitted on the immediate-unstall drive()");
+    let metadata = sent.snapshot.as_ref().unwrap().metadata.as_ref().unwrap();
     assert!(metadata.index >= at);
 }
 

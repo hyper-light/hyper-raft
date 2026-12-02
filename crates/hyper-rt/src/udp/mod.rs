@@ -306,7 +306,7 @@ impl UdpSocket {
     /// datagram: the path's MTU as the kernel holds it (the route's, or less where an ICMP "packet
     /// too big" taught it less) less the IP and UDP headers. It is RFC 8899's MAX_PLPMTU for the
     /// path (§5.1.2, "the largest size of PLPMTU", bounded by the local interface), so a search
-    /// for the path's MTU need not probe past it. `None` where the platform does not say (macOS),
+    /// for the path's MTU need not probe past it. `None` where the platform does not say,
     /// the socket has no peer, or on the simulation fabric.
     pub fn path_payload(&self) -> Result<Option<u16>, RtError> {
         match &self.inner {

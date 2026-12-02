@@ -3118,3 +3118,105 @@ fn quiet_reopened_compacted_leader_serves_lagging_learner_without_proposals_or_t
     let metadata = sent.snapshot.unwrap().metadata.unwrap();
     assert!(metadata.index >= compacted.index);
 }
+
+/// P1 regression: a quiet `Elections::Suspicion` leader stalled on `Fault::Room` with a pending
+/// explicit `request_snapshot` must serve `MsgSnapshot` as soon as stall-recovery `compact()`
+/// becomes durable and `make_again()` clears the stall, with zero extra proposals or ticks.
+#[test]
+fn stall_recovery_compaction_serves_pending_request_snapshot_without_proposals_or_ticks() {
+    let mut leader = sole(2, Unbounded, |_| {});
+    leader
+        .change(Vec::new(), &change(ConfChangeType::AddLearnerNode, 2))
+        .unwrap();
+    pump(&mut leader);
+    for data in [b"a", b"b"] {
+        leader.propose(Vec::new(), data.to_vec()).unwrap();
+    }
+    pump(&mut leader);
+    let at = leader.applied().index;
+
+    // Peer 2 requests a snapshot before any compaction has happened (`start == 0`).
+    leader
+        .step(Message {
+            msg_type: MessageType::MsgAppendResponse,
+            from: 2,
+            to: 1,
+            term: leader.term(),
+            index: at,
+            reject: true,
+            request_snapshot: at,
+            ..Message::default()
+        })
+        .unwrap();
+    assert!(
+        !pump(&mut leader)
+            .messages
+            .iter()
+            .any(|m| m.to == 2 && m.msg_type == MessageType::MsgSnapshot),
+        "no snapshot before compaction"
+    );
+
+    // Stall the leader on `Fault::Room`.
+    leader.propose(Vec::new(), b"stall".to_vec()).unwrap();
+    let mut out = Output::default();
+    leader.drive(now(), waker(), &mut out).unwrap();
+    leader.log_mut().refuse = Some(Fault::Room("the group's retained bound"));
+    leader.log_mut().make_durable();
+    leader.log_mut().full = true;
+    out.clear();
+    leader.drive(now(), waker(), &mut out).unwrap();
+    assert!(leader.is_stalled());
+
+    // Recover room via compaction while stalled; zero extra proposals or ticks after.
+    leader.log_mut().refuse = None;
+    leader.log_mut().full = false;
+    assert!(leader.compact(0, now(), waker()).unwrap());
+    let sent = pump(&mut leader)
+        .messages
+        .into_iter()
+        .find(|m| m.to == 2 && m.msg_type == MessageType::MsgSnapshot)
+        .expect("MsgSnapshot emitted once stall-recovery compaction clears the stall");
+    assert!(!leader.is_stalled());
+    let metadata = sent.snapshot.unwrap().metadata.unwrap();
+    assert!(metadata.index >= at);
+}
+
+/// P1 regression: a quiet reopened compacted `Elections::Suspicion` leader receiving a lagging
+/// learner's refusal (`store.asked == true`, `pending_request_snapshot == 0`) followed by
+/// `compact()` before `drive()` must still emit `MsgSnapshot` with zero extra proposals or ticks,
+/// reusing the snapshot `compact()` built rather than imaging twice.
+#[test]
+fn compact_between_lagging_refusal_and_drive_still_serves_snapshot_without_proposals_or_ticks() {
+    let (mut leader, compacted, probe) = reopen_compacted_suspicion_leader_with_learner();
+    leader
+        .step(Message {
+            msg_type: MessageType::MsgAppendResponse,
+            from: 2,
+            to: 1,
+            term: probe.term,
+            index: probe.index,
+            reject: true,
+            reject_hint: 0,
+            request_snapshot: 0,
+            ..Message::default()
+        })
+        .unwrap();
+    // Compaction runs before `drive()` (the leader's term no-op advanced `applied` past `start`).
+    assert!(leader.compact(0, now(), waker()).unwrap());
+    assert_eq!(leader.machine().images, 1, "compact prepared one image");
+
+    let sent = pump(&mut leader)
+        .messages
+        .into_iter()
+        .find(|m| m.to == 2 && m.msg_type == MessageType::MsgSnapshot)
+        .expect(
+            "MsgSnapshot emitted even though compact() populated store.snapshot before drive()",
+        );
+    assert_eq!(
+        leader.machine().images,
+        1,
+        "prepare_asked reused compact's snapshot without imaging twice"
+    );
+    let metadata = sent.snapshot.unwrap().metadata.unwrap();
+    assert!(metadata.index >= compacted.index);
+}

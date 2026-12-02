@@ -282,39 +282,40 @@ unsafe fn write_source_cmsg(
     from: IpAddr,
     cmsg_length: libc::socklen_t,
 ) {
-    // SAFETY: caller guarantees `header` is live and has payload room for `from`.
+    let (level, kind) = match from {
+        IpAddr::V4(_) => (libc::IPPROTO_IP, libc::IP_PKTINFO),
+        IpAddr::V6(_) => (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO),
+    };
+    // SAFETY: caller guarantees `header` is live and has payload room for `from`. Finish all
+    // writes through `&mut *header` before deriving `CMSG_DATA(header)` for Stacked Borrows.
     unsafe {
-        let h = &mut *header;
-        h.cmsg_len = cmsg_length;
+        {
+            let h = &mut *header;
+            h.cmsg_level = level;
+            h.cmsg_type = kind;
+            h.cmsg_len = cmsg_length;
+        }
         let data = libc::CMSG_DATA(header);
         match from {
-            IpAddr::V4(v4) => {
-                h.cmsg_level = libc::IPPROTO_IP;
-                h.cmsg_type = libc::IP_PKTINFO;
-                ptr::write_unaligned(
-                    data.cast::<libc::in_pktinfo>(),
-                    libc::in_pktinfo {
-                        ipi_ifindex: 0,
-                        ipi_spec_dst: libc::in_addr {
-                            s_addr: u32::from_ne_bytes(v4.octets()),
-                        },
-                        ipi_addr: libc::in_addr { s_addr: 0 },
+            IpAddr::V4(v4) => ptr::write_unaligned(
+                data.cast::<libc::in_pktinfo>(),
+                libc::in_pktinfo {
+                    ipi_ifindex: 0,
+                    ipi_spec_dst: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(v4.octets()),
                     },
-                );
-            }
-            IpAddr::V6(v6) => {
-                h.cmsg_level = libc::IPPROTO_IPV6;
-                h.cmsg_type = libc::IPV6_PKTINFO;
-                ptr::write_unaligned(
-                    data.cast::<libc::in6_pktinfo>(),
-                    libc::in6_pktinfo {
-                        ipi6_addr: libc::in6_addr {
-                            s6_addr: v6.octets(),
-                        },
-                        ipi6_ifindex: 0,
+                    ipi_addr: libc::in_addr { s_addr: 0 },
+                },
+            ),
+            IpAddr::V6(v6) => ptr::write_unaligned(
+                data.cast::<libc::in6_pktinfo>(),
+                libc::in6_pktinfo {
+                    ipi6_addr: libc::in6_addr {
+                        s6_addr: v6.octets(),
                     },
-                );
-            }
+                    ipi6_ifindex: 0,
+                },
+            ),
         }
     }
 }

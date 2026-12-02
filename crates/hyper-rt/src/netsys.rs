@@ -152,8 +152,9 @@ mod imp {
     /// The largest UDP payload the interface carrying the connected path takes, found by the
     /// socket's local address. XNU keeps no path MTU a socket can read (it has no `IP_MTU`), but
     /// `getifaddrs` gives each interface's MTU (`if_data.ifi_mtu`, on its link-level entry), which
-    /// bounds any path through it (RFC 8899 §5.1.2's MAX_PLPMTU). `None` for a socket with no peer
-    /// (its local address unspecified until it connects) or an address no interface holds.
+    /// bounds any path through it (RFC 8899 §5.1.2's MAX_PLPMTU). `None` only for a socket whose
+    /// local address is unspecified (unconnected); otherwise bounded by the interface MTU (if
+    /// found), `net.inet.udp.maxdgram`, and [`source_payload_room`].
     #[cfg(target_os = "macos")]
     pub(crate) fn path_payload(socket: &Socket) -> Result<Option<u16>, RtError> {
         let local = local_addr(socket)?;

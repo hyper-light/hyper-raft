@@ -421,6 +421,9 @@ pub struct Replica<L: LogStore, M: StateMachine, B: Budget = Unbounded> {
     waiting: Vec<u64>,
     /// A page of a member's catch-up is being read or waits its turn: its answer wakes the owner.
     catching_up: bool,
+    /// A compaction's `Kind::Start` became durable; waiting explicit snapshot requests are served
+    /// once the replica is unstalled (`Replica::drive`).
+    serve_compacted: bool,
 }
 
 /// A value no other opening of a member states, with overwhelming likelihood: the keys std's
@@ -590,6 +593,7 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             pages: Vec::new(),
             waiting: Vec::new(),
             catching_up: false,
+            serve_compacted: false,
         };
         // The compaction rule weighs the log against the image of what the member opened with,
         // as its machine states it without making it. A log compacted before the restart serves
@@ -815,6 +819,7 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         self.paged = false;
         self.reads.clear();
         self.reports.clear();
+        self.serve_compacted = false;
         self.fenced = Some(cause.clone());
         ReplicaError::Fenced(cause)
     }
@@ -1657,6 +1662,9 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
                 r.take_light(out)?;
                 r.quiet_commit(now, waker)?;
                 r.stream_catch_up(waker, out)?;
+                if std::mem::take(&mut r.serve_compacted) {
+                    r.serve_snapshot_waiters(None, out)?;
+                }
                 r.prepare_asked(out)?;
             }
             r.release_reads(out);
@@ -1794,8 +1802,8 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
                     stall.freed = true;
                 }
                 // CP-T3.2. A peer may have requested an image before one existed.
-                // A durable compaction can satisfy that request even on a quiet group.
-                self.serve_snapshot_waiters(None, out)?;
+                // Defer serving until `drive()` runs unstalled (after any `make_again()`).
+                self.serve_compacted = true;
             }
             return self.tell_durable_commit();
         };
@@ -2706,24 +2714,25 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     }
 
     /// Prepares the snapshot the core asked for while none was prepared: a member that opened on
-    /// a compacted log holds none until then (Amphora §7.6). Once prepared on a leader, serves
-    /// waiting peers immediately so quiet suspicion-elected groups never deadlock waiting for a
-    /// tick or proposal. A log never compacted holds every entry a member lacks.
+    /// a compacted log holds none until then (Amphora §7.6). Once prepared on a leader (or already
+    /// prepared by a compaction before `drive()` ran), serves waiting peers immediately so quiet
+    /// suspicion-elected groups never deadlock waiting for a tick or proposal. A log never
+    /// compacted holds every entry a member lacks.
     fn prepare_asked(&mut self, out: &mut Output<M::Answer>) -> Result<(), ReplicaError> {
         let store = self.node.store();
         let asked = store.asked.replace(false);
-        if store.snapshot.is_some() {
+        let has_snapshot = store.snapshot.is_some();
+        if (has_snapshot && !asked) || !self.is_leader() {
             return Ok(());
         }
         let start = store.log.bounds().map(|(start, _)| start.index);
         let start = start.map_err(|e| self.fence(Cause::Core(hyper_raft::Error::Storage(e))))?;
-        if start == 0 {
+        if start == 0 || (!asked && !self.any_peer_needs_snapshot(start)) {
             return Ok(());
         }
-        if !asked && !(self.is_leader() && self.any_peer_needs_snapshot(start)) {
-            return Ok(());
+        if !has_snapshot {
+            self.prepare()?;
         }
-        self.prepare()?;
         self.serve_snapshot_waiters(Some(start), out)
     }
 

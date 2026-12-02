@@ -323,10 +323,18 @@ impl UdpSocket {
     /// to one, a listener. `None` where the platform does not say, or on the simulation fabric.
     pub fn path_payload_to(&self, remote: SocketAddr) -> Result<Option<u16>, RtError> {
         match &self.inner {
-            Inner::Real { .. } => {
+            Inner::Real { socket } => {
                 let asked = netsys::dgram_socket(Family::of(remote))?;
                 netsys::connect(&asked, remote)?;
-                netsys::path_payload(&asked)
+                let path = netsys::path_payload(&asked)?;
+                #[cfg(target_os = "macos")]
+                let path = Some(
+                    path.unwrap_or(u16::MAX)
+                        .min(netsys::source_payload_room(socket)?),
+                );
+                #[cfg(not(target_os = "macos"))]
+                let _ = socket;
+                Ok(path)
             }
             Inner::Sim { .. } => Ok(None),
             Inner::Moved => Err(moved()),

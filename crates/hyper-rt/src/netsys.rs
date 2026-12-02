@@ -170,12 +170,32 @@ mod imp {
         // SAFETY: `head` is the list getifaddrs returned, freed here only.
         unsafe { libc::freeifaddrs(head) };
         // XNU also refuses any datagram past its UDP cap (`net.inet.udp.maxdgram`, 9,216 bytes by
-        // default), below loopback's MTU: what passes both is what the path carries.
-        let payload = mtu.map(|mtu| super::payload_of(mtu, socket.family));
-        Ok(match (payload, udp_datagram_cap()) {
-            (Some(payload), Some(cap)) => Some(payload.min(cap)),
-            (payload, _) => payload,
-        })
+        // default), below loopback's MTU, and charges packet-info control bytes against SO_SNDBUF
+        // on atomic sends (at the UDP cap such a send can return EAGAIN forever, even on an empty
+        // socket): what passes all three is what the path carries.
+        let source_room = source_payload_room(socket)?;
+        Ok(Some(
+            mtu.map(|n| super::payload_of(n, socket.family))
+                .into_iter()
+                .chain(udp_datagram_cap())
+                .fold(source_room, u16::min),
+        ))
+    }
+
+    /// The largest UDP payload that still leaves room in `socket`'s `SO_SNDBUF` for a packet-info
+    /// control message (`IP_PKTINFO` / `IPV6_PKTINFO`) on an atomic XNU send.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn source_payload_room(socket: &Socket) -> Result<u16, RtError> {
+        let send = rustix::net::sockopt::socket_send_buffer_size(&socket.fd)
+            .map_err(|e| refused("getsockopt(SO_SNDBUF)", e))?;
+        let size = match socket.family {
+            Family::V4 => std::mem::size_of::<libc::in_pktinfo>(),
+            Family::V6 => std::mem::size_of::<libc::in6_pktinfo>(),
+        };
+        // SAFETY: CMSG_SPACE computes the aligned space of one fixed-size socket control message.
+        let control = unsafe { libc::CMSG_SPACE(u32::try_from(size).unwrap_or(u32::MAX)) };
+        let control = usize::try_from(control).unwrap_or(usize::MAX);
+        Ok(u16::try_from(send.saturating_sub(control)).unwrap_or(u16::MAX))
     }
 
     /// The host's cap on a UDP datagram's payload (`net.inet.udp.maxdgram`), if it says.
@@ -1159,6 +1179,8 @@ pub(crate) mod imp {
 pub(crate) use imp as winsock;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use imp::dont_fragment;
+#[cfg(target_os = "macos")]
+pub(crate) use imp::source_payload_room;
 pub(crate) use imp::{OwnedDatagram, Socket};
 pub(crate) use imp::{
     adopt, bind, connect, dgram_socket, into_owned, local_addr, path_payload, port_sharing,

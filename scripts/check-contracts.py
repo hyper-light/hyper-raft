@@ -67,7 +67,7 @@ UNSAFE_ALLOWED = {
     "crates/hyper-rt/src/machine/wake.rs":
         "the wake probe's thread parking and placement calls",
     "crates/hyper-rt/src/netsys.rs":
-        "Winsock 2: WSAStartup, socket, bind, sendto, recvfrom, setsockopt, ioctlsocket (the datagram socket on Windows, IPv4 and IPv6); IP_DONTFRAG and IPV6_DONTFRAG (macOS)",
+        "Winsock 2: WSAStartup, socket, bind, sendto, recvfrom, setsockopt, ioctlsocket (the datagram socket on Windows, IPv4 and IPv6); IP_DONTFRAG, IPV6_DONTFRAG and CMSG_SPACE for packet-info headroom (macOS)",
     "crates/hyper-rt/src/localsys.rs":
         "AF_UNIX stream sockets and the peer's identity: getpeereid and LOCAL_PEERPID (macOS); Winsock AF_UNIX, SIO_AF_UNIX_GETPEERPID, OpenProcessToken and GetTokenInformation(TokenUser) (Windows)",
     "crates/hyper-rt/src/signal.rs":
@@ -76,7 +76,7 @@ UNSAFE_ALLOWED = {
     "crates/hyper-rt/src/tcpsys.rs":
         "Winsock 2 stream calls (socket, accept, connect, recv, send, WSARecv, WSASend over IoSlice's WSABUF layout, shutdown) and the TCP options rustix lacks (TCP_NOTSENT_LOWAT, TCP_RXT_CONNDROPTIME, SO_NOSIGPIPE)",
     "crates/hyper-rt/src/udp/linux.rs":
-        "sendmmsg, recvmmsg, UDP_SEGMENT, UDP_GRO and SCM_TIMESTAMPNS control messages, which rustix 1.1 lacks (batched UDP, docs/runtime.md §5.1); "
+        "sendmmsg, recvmmsg, UDP_SEGMENT, UDP_GRO, SCM_TIMESTAMPNS and IP_PKTINFO / IPV6_PKTINFO control messages, which rustix 1.1 lacks (batched UDP, docs/runtime.md §5.1); "
         "getsockopt(SO_MEMINFO), the kernel's account of a receive queue (docs/transport.md §4i)",
     "crates/hyper-rt/tests/console_close.rs":
         "CreatePipe, CreatePseudoConsole, ClosePseudoConsole, the process-thread attribute list and "
@@ -90,7 +90,7 @@ UNSAFE_ALLOWED = {
         "one kevent change through rustix (unsafe by signature: the udata word), the kqueue driver's "
         "re-arm measured alone (measurement only, docs/runtime.md §15 item 7)",
     "crates/hyper-rt/src/udp/macos.rs":
-        "recvmsg with SCM_TIMESTAMP_MONOTONIC and mach_absolute_time, which rustix drops (kernel receive stamps, docs/runtime.md §5.1)",
+        "recvmsg and sendmsg with SCM_TIMESTAMP_MONOTONIC, IP_PKTINFO / IPV6_PKTINFO and mach_absolute_time, which rustix drops (kernel receive stamps and local-address echo, docs/runtime.md §5.1)",
     "crates/hyper-rt/src/retire.rs":
         "the counted-pin protocol's raw entry pointer: published from a Box, read under a pin, freed by the last reader of its retirement (docs/runtime.md §4.3)",
     "crates/hyper-rt/src/registry.rs":

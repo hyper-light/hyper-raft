@@ -414,19 +414,19 @@ fn check_swept_corrupt(state: &State, slot: u32, corrupt: &[u128]) -> Result<(),
 }
 
 /// Lays copies of every live piece of the swept frames into the payload, verifying before any
-/// tail-advancing frame is written that no live group's record was corrupt and every live piece
-/// of `read.slot` was copied.
+/// tail-advancing frame is written that no live group's un-removed record in the swept segment
+/// was corrupt and every live piece of `read.slot` was copied.
 pub(crate) fn sweep(
     state: &State,
     p: &Params,
     read: &SweepRead,
-    frames: &[crate::device::Swept],
+    swept: &crate::device::SweptSegment,
     payload: &mut Payload,
     records: &mut u32,
 ) -> Result<Sweep, LogError> {
+    check_swept_corrupt(state, read.slot, &swept.active_corrupt)?;
     let mut moved = Vec::new();
-    for frame in frames {
-        check_swept_corrupt(state, read.slot, &frame.corrupt)?;
+    for frame in &swept.frames {
         let copies = live_copies(state, read.slot, frame.base, &frame.records);
         for copy in &copies {
             let placed = format::put(payload, &copy.record(), p.tag)

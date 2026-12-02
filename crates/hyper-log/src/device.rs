@@ -357,7 +357,7 @@ pub(crate) enum Completion {
         /// The confirmation's write and flush, timed.
         timing: Timing,
     },
-    Sweep(Result<Vec<Swept>, LogError>),
+    Sweep(Result<SweptSegment, LogError>),
     /// A piece of a fill ahead written, flushed with the slot's last piece, or failed.
     Fill {
         result: Result<(), LogError>,
@@ -368,12 +368,18 @@ pub(crate) enum Completion {
     Looked,
 }
 
-/// One verified frame of a swept tail: the file offset of its payload, its decoded records, and
-/// any group IDs whose inner `entry_crc`-corrupt records were skipped under quarantining.
+/// What a sweep read from the tail segment: its verified frames in order, plus any group IDs
+/// that still have an un-removed inner `entry_crc`-corrupt record in this segment after
+/// replay-order [`Owned::Removed`] clearing.
+pub(crate) struct SweptSegment {
+    pub(crate) frames: Vec<Swept>,
+    pub(crate) active_corrupt: Vec<u128>,
+}
+
+/// One verified frame of a swept tail: the file offset of its payload and its decoded records.
 pub(crate) struct Swept {
     pub(crate) base: u64,
     pub(crate) records: Vec<Owned>,
-    pub(crate) corrupt: Vec<u128>,
 }
 
 /// Runs of entries to read back, each a block-aligned span of the file, and where each entry
@@ -923,14 +929,15 @@ impl<F: BlockFile> Device<F> {
 
     /// The verified frames of `segment` from `offset` to its end `end`, read through a window of
     /// a segment: nothing writes the tail while it is swept.
-    fn sweep(&self, segment: Segment, offset: u64, end: u64) -> Result<Vec<Swept>, LogError> {
+    fn sweep(&self, segment: Segment, offset: u64, end: u64) -> Result<SweptSegment, LogError> {
         let mut reader = Reader::new(
             &self.file,
             self.file.layout_block(),
             self.segment_bytes,
             self.mac.clone(),
         )?;
-        let mut out = Vec::new();
+        let mut frames = Vec::new();
+        let mut active_corrupt = Vec::new();
         let mut offset = offset;
         loop {
             let (header, bytes, padded) = match reader.frame_at(segment, offset, end)? {
@@ -943,29 +950,52 @@ impl<F: BlockFile> Device<F> {
             let body = bytes
                 .get(FRAME_HEADER_LEN..header.mac_at().unwrap_or(0))
                 .ok_or(LogError::Damaged("a frame shorter than its header says"))?;
-            let (records, corrupt) = if self.quarantining {
-                let decoded = format::records_quarantining(body, header.records)
-                    .ok_or(LogError::Damaged("a verified frame does not decode"))?;
-                let corrupt = decoded.corrupt.into_iter().map(|bad| bad.group).collect();
-                (decoded.records, corrupt)
-            } else {
-                let records = format::records(body, header.records)
-                    .ok_or(LogError::Damaged("a verified frame does not decode"))?;
-                (records, Vec::new())
-            };
+            let records = self.decode_swept_frame(body, header.records, &mut active_corrupt)?;
             let base = offset
                 .checked_add(FRAME_HEADER_BYTES)
                 .ok_or(LogError::Damaged("an offset past u64"))?;
-            out.push(Swept {
-                base,
-                records,
-                corrupt,
-            });
+            frames.push(Swept { base, records });
             offset = offset
                 .checked_add(padded)
                 .ok_or(LogError::Damaged("an offset past u64"))?;
         }
-        Ok(out)
+        Ok(SweptSegment {
+            frames,
+            active_corrupt,
+        })
+    }
+
+    /// Decodes one verified frame during a tail sweep, maintaining segment-wide replay-order
+    /// `active_corrupt` under quarantining so an [`Owned::Removed`] clears prior corrupt records
+    /// for that group while preserving any corruption occurring after removal.
+    fn decode_swept_frame(
+        &self,
+        body: &[u8],
+        count: u32,
+        active_corrupt: &mut Vec<u128>,
+    ) -> Result<Vec<Owned>, LogError> {
+        if !self.quarantining {
+            return format::records(body, count)
+                .ok_or(LogError::Damaged("a verified frame does not decode"));
+        }
+        let steps = format::records_quarantining_in_order(body, count)
+            .ok_or(LogError::Damaged("a verified frame does not decode"))?;
+        let mut records = Vec::with_capacity(steps.len());
+        for step in steps {
+            match step {
+                Err(bad) => {
+                    if !active_corrupt.contains(&bad.group) {
+                        active_corrupt.push(bad.group);
+                    }
+                }
+                Ok(Owned::Removed { group }) => {
+                    active_corrupt.retain(|&g| g != group);
+                    records.push(Owned::Removed { group });
+                }
+                Ok(record) => records.push(record),
+            }
+        }
+        Ok(records)
     }
 
     /// Reads each run in one read, and copies each entry that verifies as the one asked for

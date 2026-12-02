@@ -70,18 +70,13 @@ pub struct FlappingReport {
 /// never delay or block elections.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlappingDetector {
-    window_ns: u64,
+    window: Duration,
     threshold: usize,
     ring: Vec<Transition>,
     head: usize,
     last_term: u64,
     last_leader: NodeId,
     total_transitions: u64,
-}
-
-/// Converts a [`Duration`] to nanoseconds, saturating at `u64::MAX`.
-fn duration_ns(d: Duration) -> u64 {
-    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl FlappingDetector {
@@ -96,7 +91,7 @@ impl FlappingDetector {
         let mut ring = Vec::new();
         ring.try_reserve_exact(config.threshold).ok()?;
         Some(Self {
-            window_ns: duration_ns(config.window),
+            window: config.window,
             threshold: config.threshold,
             ring,
             head: 0,
@@ -117,8 +112,8 @@ impl FlappingDetector {
     }
 
     /// Current sliding window length.
-    pub fn window(&self) -> Duration {
-        Duration::from_nanos(self.window_ns)
+    pub const fn window(&self) -> Duration {
+        self.window
     }
 
     /// Transition count threshold that triggers [`FlappingReport::flapping`].
@@ -130,7 +125,7 @@ impl FlappingDetector {
     /// Zero durations are ignored.
     pub fn set_window(&mut self, window: Duration) {
         if !window.is_zero() {
-            self.window_ns = duration_ns(window);
+            self.window = window;
         }
     }
 
@@ -174,10 +169,13 @@ impl FlappingDetector {
 
     /// Evaluates flapping telemetry at `now_ns` without recording a new transition.
     pub fn report(&self, now_ns: u64) -> FlappingReport {
+        let window_ns = self.window.as_nanos();
         let in_window = self
             .ring
             .iter()
-            .filter(|t| t.at_ns <= now_ns && now_ns.saturating_sub(t.at_ns) <= self.window_ns)
+            .filter(|t| {
+                t.at_ns <= now_ns && u128::from(now_ns.saturating_sub(t.at_ns)) <= window_ns
+            })
             .count();
         FlappingReport {
             flapping: in_window >= self.threshold,
@@ -227,6 +225,17 @@ mod tests {
         let cfg = FlappingConfig::from_election_span(Duration::from_millis(50), 4, 3).unwrap();
         assert_eq!(cfg.window, Duration::from_millis(200));
         assert_eq!(cfg.threshold, 3);
+
+        // Lossless Duration round-trip above `u64::MAX` ns.
+        let huge = Duration::new(u64::MAX / 2, 123_456_789);
+        let mut det = FlappingDetector::new(FlappingConfig {
+            window: huge,
+            threshold: 2,
+        })
+        .unwrap();
+        assert_eq!(det.window(), huge);
+        det.set_window(Duration::ZERO);
+        assert_eq!(det.window(), huge);
     }
 
     #[test]

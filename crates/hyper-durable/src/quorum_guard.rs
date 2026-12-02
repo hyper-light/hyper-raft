@@ -206,10 +206,20 @@ impl EvictionLimiter {
     }
 
     /// Updates the rate window dynamically (e.g. as measured `election_span` moves) without
-    /// discarding prior arrival history. Zero durations are ignored.
+    /// discarding prior arrival history or relaxing an already-frozen rate limit. Zero durations
+    /// are ignored.
     pub fn set_window(&mut self, window: Duration) {
-        if !window.is_zero() {
-            self.window = window;
+        if window.is_zero() {
+            return;
+        }
+        let prev_allow = self
+            .initialized
+            .then(|| self.tat_scaled.saturating_sub(self.burst_scaled()));
+        self.window = window;
+        if let Some(prev_allow) = prev_allow {
+            self.tat_scaled = self
+                .tat_scaled
+                .max(prev_allow.saturating_add(self.burst_scaled()));
         }
     }
 
@@ -517,5 +527,41 @@ mod tests {
         let huge = Duration::new(u64::MAX / 2, 987_654_321);
         live.set_window(huge);
         assert_eq!(live.window(), huge);
+    }
+
+    #[test]
+    fn widening_window_never_unlocks_frozen_budget() {
+        let mut limiter = EvictionLimiter::new(EvictionBudget {
+            window: Duration::from_secs(10),
+            max_evictions: 2,
+            systemic_peers: None,
+        });
+        // Exhaust burst of 2 at t = 0: next eviction allowed at t = 5s.
+        assert_eq!(limiter.try_evict(0, 5, 1, 1), EvictionDecision::Allow);
+        assert_eq!(limiter.try_evict(0, 5, 1, 1), EvictionDecision::Allow);
+        let frozen_at = 3_000_000_000u64;
+        assert_eq!(
+            limiter.check(frozen_at, 5, 1, 1),
+            EvictionDecision::FrozenBudget
+        );
+        let prev_next = limiter.next_budget_ns().unwrap();
+        assert_eq!(prev_next, 5_000_000_000);
+
+        // Widening window 10s -> 20s must NOT unlock the frozen eviction at t = 3s!
+        limiter.set_window(Duration::from_secs(20));
+        assert_eq!(
+            limiter.check(frozen_at, 5, 1, 1),
+            EvictionDecision::FrozenBudget
+        );
+        assert_eq!(
+            limiter.try_evict(frozen_at, 5, 1, 1),
+            EvictionDecision::FrozenBudget
+        );
+        assert!(limiter.next_budget_ns().unwrap() >= prev_next);
+        // Once past the preserved allow timestamp, eviction is allowed again.
+        assert_eq!(
+            limiter.try_evict(prev_next, 5, 1, 1),
+            EvictionDecision::Allow
+        );
     }
 }

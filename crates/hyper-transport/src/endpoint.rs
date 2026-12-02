@@ -1797,7 +1797,8 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C, 
         kind: C::Kind,
         frame: &[u8],
     ) -> Result<(), Refusal> {
-        self.core.now = self.core.now.max(now);
+        let now = self.core.now.max(now);
+        self.core.now = now;
         self.send_frame_inner(now, peer, lane, kind, frame)
     }
 

@@ -954,6 +954,11 @@ fn run_shed_poll_timeout_and_send_frame_at_sim(
     // release_lane(1, 1): the held bulk Snapshot frame MUST be admitted (not dropped as shed)!
     sim.server.handle_timeout(shed_until);
     assert!(!sim.server.shed_active(shed_until));
+    assert_eq!(sim.server.load_shedder().expiry(), None);
+    assert!(
+        sim.server.poll_timeout().is_none_or(|t| t > shed_until),
+        "expired shed deadline must not remain in server poll_timeout()"
+    );
     sim.server.release_lane(1, 1).unwrap();
     sim.drain_events();
     let mut admitted_held = false;
@@ -973,16 +978,20 @@ fn run_shed_poll_timeout_and_send_frame_at_sim(
         "release_lane after handle_timeout(shed_until) with zero traffic must admit held frame"
     );
 
-    // 3) Arm shedding on the client for 50ms: poll_timeout() <= shed_until, send_frame and
-    // send_frame_at refuse non-critical work before expiry while rank == 0 passes; then with zero
-    // traffic, handle_timeout(shed_until) makes send_frame succeed immediately!
-    let client_arm = shed_until;
-    let client_until = client_arm + shed_dur;
-    sim.client.shed_for(client_arm, shed_dur);
+    // 3) Advance the simulation cleanly past any pending client delayed-ACK so client is quiet,
+    // then arm shedding on the client for 50ms: `poll_timeout() == Some(client_until)`,
+    // `send_frame`/`send_frame_at` refuse Busy before expiry, and `handle_timeout(client_until)`
+    // clears expiry and `poll_timeout()` with zero intervening traffic!
+    sim.advance_silent_to(sim.instant_ns(shed_until))?;
+    sim.pump_until_quiet()?;
+    let client_arm = sim.now();
+    let client_shed_dur = Duration::from_millis(5);
+    let client_until = client_arm + client_shed_dur;
+    sim.client.shed_for(client_arm, client_shed_dur);
     let cli_timeout = sim.client.poll_timeout().expect("client timeout scheduled");
-    assert!(
-        cli_timeout <= client_until,
-        "client poll_timeout ({cli_timeout:?}) must be <= shed_until ({client_until:?})"
+    assert_eq!(
+        cli_timeout, client_until,
+        "client poll_timeout ({cli_timeout:?}) must equal shed_until ({client_until:?})"
     );
     assert_eq!(
         sim.client.send_frame(2, 1, Kind::Snapshot, b"shed-1"),
@@ -990,7 +999,7 @@ fn run_shed_poll_timeout_and_send_frame_at_sim(
     );
     assert_eq!(
         sim.client.send_frame_at(
-            client_arm + Duration::from_millis(10),
+            client_arm + Duration::from_millis(1),
             2,
             1,
             Kind::Snapshot,
@@ -998,31 +1007,39 @@ fn run_shed_poll_timeout_and_send_frame_at_sim(
         ),
         Err(Refusal::Busy)
     );
+    // Path A: handle_timeout(client_until) clears shedder with zero traffic -> poll_timeout no
+    // longer points at client_until and send_frame succeeds immediately!
+    sim.client.handle_timeout(client_until);
+    assert!(!sim.client.shed_active(client_until));
+    assert_eq!(sim.client.load_shedder().expiry(), None);
+    assert!(
+        sim.client.poll_timeout().is_none_or(|t| t > client_until),
+        "expired shed deadline must not remain in client poll_timeout()"
+    );
+    sim.client
+        .send_frame(2, 1, Kind::Snapshot, b"admitted-after-timeout")
+        .unwrap();
+
+    // Path B: re-arm shedding (rank == 0 Append passes during shed while Snapshot refuses Busy),
+    // then call send_frame_at(client_until2, ...) directly WITHOUT calling handle_timeout ->
+    // must immediately admit non-critical work and clear shedding!
+    let client_until2 = client_until + client_shed_dur;
+    sim.client.shed_for(client_until, client_shed_dur);
+    assert!(sim.client.shed_active(client_until));
     sim.client
         .send_frame_at(
-            client_arm + Duration::from_millis(10),
+            client_until + Duration::from_millis(1),
             2,
             0,
             Kind::Append,
             b"critical-during-shed",
         )
         .unwrap();
-    // Path A: handle_timeout(client_until) clears shedder with zero traffic -> send_frame succeeds!
-    sim.client.handle_timeout(client_until);
-    assert!(!sim.client.shed_active(client_until));
-    sim.client
-        .send_frame(2, 1, Kind::Snapshot, b"admitted-after-timeout")
-        .unwrap();
-
-    // Path B: re-arm shedding, then call send_frame_at(client_until2, ...) directly WITHOUT
-    // calling handle_timeout -> must immediately admit non-critical work and clear shedding!
-    let client_until2 = client_until + shed_dur;
-    sim.client.shed_for(client_until, shed_dur);
-    assert!(sim.client.shed_active(client_until));
     sim.client
         .send_frame_at(client_until2, 2, 1, Kind::Snapshot, b"admitted-by-send-at")
         .unwrap();
     assert!(!sim.client.shed_active(client_until2));
+    assert_eq!(sim.client.load_shedder().expiry(), None);
 
     #[cfg(feature = "oracle")]
     {

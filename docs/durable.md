@@ -1710,7 +1710,13 @@ Tests (`crates/hyper-durable/tests`):
     mid-file outer frame-CRC or sealed-log MAC failure strictly fails closed (`LogError::Damaged` /
     `LogError::Tampered`) so sibling Raft votes (`HardState`) can never be dropped silently.
     Single-group quarantine applies only inside frames whose outer header and CRC/MAC verified
-    cleanly, using `format::records_quarantining` to isolate an inner `entry_crc`-failed group
-    into `recovery.damaged` + `quarantined` while preserving all sibling groups intact.
+    cleanly, using `format::records_quarantining_in_order` (with `format::records_quarantining` as
+    the public companion) to isolate an inner `entry_crc`-failed group into `recovery.damaged` +
+    `quarantined` while preserving all sibling groups intact. Replay clears prior quarantine for a
+    group when `Owned::Removed` is replayed (in exact inter- and intra-frame record order) so a
+    quarantined -> removed -> rebuilt group survives reopen and removed groups are never
+    resurrected as `Damaged`. Tail sweeps apply the same segment-wide replay-order `Owned::Removed`
+    clearing and validate both zero remaining active-corrupt live groups and exact live-piece count
+    completeness strictly before laying out or flushing any tail-advancing frame.
 
 

@@ -5201,3 +5201,138 @@ fn d1_double_read_rescues_transient_header_glitch_on_second_frame_of_earlier_seg
     assert_eq!(reopened.entries(1, 1, 4, u64::MAX).unwrap().len(), 3);
     let _ = closed(reopened);
 }
+
+/// Same-segment `quarantined -> Removed -> rebuilt` tail sweep: when group 2's corrupt record,
+/// its `Removed` record, and its rebuilt live records ALL reside in tail segment 0, sweeping
+/// segment 0 clears pre-`Removed` corruption in replay order instead of fencing the shared WAL,
+/// relocates both group 2's rebuilt state and sibling group 1 cleanly, and reopens cleanly.
+#[test]
+fn sweep_tail_with_same_segment_removed_and_rebuilt_quarantined_group() {
+    let settings = config(8, 3);
+    let mut told_cfg = settings;
+    told_cfg.waits = Waits::Told;
+    let log = Log::create(sim(771), told_cfg, ID).unwrap();
+    let p1 = log
+        .submit(
+            1,
+            Update {
+                entries: Some(entries(1, &[5])),
+                hard_state: Some(HardState {
+                    term: 5,
+                    vote: 2,
+                    commit: 1,
+                    held: None,
+                }),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    let p2 = log
+        .submit(
+            2,
+            Update {
+                entries: Some(entries(1, &[3])),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    log.cut().unwrap();
+    p1.wait().unwrap();
+    p2.wait().unwrap();
+    let clean = closed(log);
+    let frames = segment0_frames_for(&clean, settings.segment_bytes);
+    let (shared_offset, shared_hdr) = frames[1];
+    corrupt_group_entry_crc_keep_outer(&clean, shared_offset, shared_hdr, 2);
+
+    // Open quarantining: writes Damaged(2) fence into segment 0.
+    let (opened, qr) = Log::open_quarantining(clean, settings, ID).unwrap();
+    assert_eq!(qr.recovery.damaged, vec![2]);
+
+    // Remove group 2 and rebuild group 2 with fresh Start + Entries + HardState ALL in segment 0!
+    opened
+        .write(
+            2,
+            Update {
+                remove: true,
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    let rebuilt_hard = HardState {
+        term: 9,
+        vote: 1,
+        commit: 11,
+        held: None,
+    };
+    opened
+        .write(
+            2,
+            Update {
+                start: Some(Start { index: 10, term: 8 }),
+                entries: Some(entries(11, &[9])),
+                hard_state: Some(rebuilt_hard),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    // Confirm the corrupt record, Damaged(2), Removed(2), and rebuilt group 2 ALL reside in
+    // segment 0 (5 frames: empty frame 0 + shared frame 1 + Damaged(2) + Removed(2) + rebuild).
+    let seg0_count = opened
+        .with_file(move |file| segment0_frames_for(file, settings.segment_bytes).len())
+        .unwrap();
+    assert_eq!(
+        seg0_count, 5,
+        "expected empty, corrupt, Damaged, Removed, and rebuilt frames all inside segment 0"
+    );
+
+    // Drive sibling traffic on group 3 (advancing start to stay tiny) until usable_segments < 2
+    // forces a sweep of segment 0!
+    for i in 1..=64u64 {
+        opened
+            .write(
+                3,
+                Update {
+                    start: (i > 1).then_some(Start {
+                        index: i - 1,
+                        term: 1,
+                    }),
+                    entries: Some(entries(i, &[1])),
+                    ..Update::default()
+                },
+            )
+            .unwrap();
+        if opened.stats(None).unwrap().sweeps >= 1 {
+            break;
+        }
+    }
+    assert!(
+        opened.stats(None).unwrap().sweeps >= 1,
+        "expected segment 0 sweep to run and succeed"
+    );
+
+    // Verify both rebuilt group 2 and sibling group 1 survived the sweep and a clean reopen.
+    let g2 = opened
+        .view(2)
+        .unwrap()
+        .expect("rebuilt group 2 must survive sweep");
+    assert_eq!(g2.start, Start { index: 10, term: 8 });
+    assert_eq!(g2.last, 11);
+    assert_eq!(g2.hard_state, Some(rebuilt_hard));
+    assert_eq!(opened.entries(2, 11, 12, u64::MAX).unwrap().len(), 1);
+    assert_eq!(opened.view(1).unwrap().unwrap().last, 1);
+
+    let after_sweep = closed(opened);
+    let (reopened, qr2) = Log::open_quarantining(after_sweep, settings, ID).unwrap();
+    assert!(qr2.quarantined.is_empty());
+    assert!(qr2.recovery.damaged.is_empty());
+    let g2_reopened = reopened
+        .view(2)
+        .unwrap()
+        .expect("rebuilt group 2 present after reopen");
+    assert_eq!(g2_reopened.start, Start { index: 10, term: 8 });
+    assert_eq!(g2_reopened.last, 11);
+    assert_eq!(g2_reopened.hard_state, Some(rebuilt_hard));
+    assert_eq!(reopened.entries(2, 11, 12, u64::MAX).unwrap().len(), 1);
+    assert_eq!(reopened.view(1).unwrap().unwrap().last, 1);
+    let _ = closed(reopened);
+}

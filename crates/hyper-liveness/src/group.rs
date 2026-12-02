@@ -87,6 +87,10 @@ struct Entry {
     /// Last observed monotonic peer incarnation (`Liveness::observed_run`), used to detect peer
     /// restarts and clear stale pending/wedged state from a previous process run.
     run: Option<u64>,
+    /// A peer restart was observed in [`GroupHealth::note_pending`] while this entry was
+    /// [`GroupState::Wedged`]: the next [`GroupHealth::poll`] must emit [`GroupState::Healthy`]
+    /// without discarding the new incarnation's pending work.
+    recovery_owed: bool,
     /// RFC 6298 tail over healthy progress completions of this `(group, peer)`.
     progress_tail: FlushTail,
 }
@@ -112,6 +116,7 @@ impl Entry {
             Some(prev) if prev != current => {
                 self.run = Some(current);
                 self.pending = None;
+                self.recovery_owed = false;
                 let transition = if self.state == GroupState::Wedged {
                     self.state = GroupState::Healthy;
                     Some(GroupState::Healthy)
@@ -133,6 +138,11 @@ impl Entry {
     fn judge(&mut self, peer: PeerId, now_ns: u64, liveness: &Liveness) -> Option<GroupState> {
         if let RunCheck::Restarted(transition) = self.check_run(liveness.observed_run(peer)) {
             return transition;
+        }
+        if self.recovery_owed {
+            self.recovery_owed = false;
+            self.state = GroupState::Healthy;
+            return Some(GroupState::Healthy);
         }
         if self.state == GroupState::Wedged {
             return None;
@@ -249,12 +259,16 @@ impl GroupHealth {
             }
             _ => false,
         };
-        // If the peer restarted while Healthy, replace any stale pre-restart pending wait and
-        // anchor the new run. While Wedged, keep the old run so `poll` emits Healthy on restart.
-        if restarted && entry.state == GroupState::Healthy {
+        // On a peer restart, anchor the new run and record its fresh pending work cleanly; if
+        // the prior incarnation was `Wedged`, remember that `poll` still owes a `Healthy`
+        // transition without wiping the new run's pending work.
+        if restarted {
             entry.run = observed_run;
             let taken = liveness.report(peer).map_or(0, |report| report.taken);
             entry.pending = Some(Pending { since_ns, taken });
+            if entry.state == GroupState::Wedged {
+                entry.recovery_owed = true;
+            }
             return Ok(());
         }
         match entry.pending.as_mut() {
@@ -287,6 +301,7 @@ impl GroupHealth {
         }
         if was_wedged {
             entry.state = GroupState::Healthy;
+            entry.recovery_owed = false;
             Some(GroupState::Healthy)
         } else {
             None
@@ -301,6 +316,7 @@ impl GroupHealth {
         entry.pending = None;
         if entry.state == GroupState::Wedged {
             entry.state = GroupState::Healthy;
+            entry.recovery_owed = false;
             Some(GroupState::Healthy)
         } else {
             None
@@ -703,5 +719,83 @@ mod tests {
         assert_eq!(health.state(1, 2), Some(GroupState::Healthy));
         assert_eq!(health.state(2, 2), Some(GroupState::Healthy));
         assert!(health.wedged().next().is_none());
+    }
+
+    /// `Wedged(run=1) -> restart(run=2) -> note_pending(before poll) -> poll`:
+    /// the first `poll` emits `GroupState::Healthy` WITHOUT discarding the new run's pending work,
+    /// so subsequent polls still detect a genuine `GroupState::Wedged` on `run=2`.
+    #[test]
+    fn group_health_note_pending_after_restart_before_poll_preserves_new_run_pending() {
+        let (mut a, mut b, mut now) = configured_pair(1);
+        let mut health = GroupHealth::new(4).unwrap();
+        health.note_pending(1, 2, now, &a).unwrap();
+
+        // Drive group 1 to Wedged on peer 2 (run = 1).
+        let mut changes = Vec::new();
+        for _ in 0..200 {
+            exchange_once(&mut a, &mut b, &mut now);
+            health.poll(now, &a, &mut changes);
+            if health.state(1, 2) == Some(GroupState::Wedged) {
+                break;
+            }
+        }
+        assert_eq!(health.state(1, 2), Some(GroupState::Wedged));
+
+        // Peer 2 restarts on run = 2 and exchanges enough heartbeats for `a` to observe run = 2
+        // and trust peer 2 again BEFORE `health.poll` is called.
+        let freshness_ns = a.report(2).unwrap().freshness.unwrap().as_nanos() as u64;
+        now += freshness_ns + 10 * MS;
+        let mut history = Exposure::new();
+        history.on_exposure(Duration::from_secs(3_600));
+        let mut b_restarted = Liveness::new(Settings {
+            local: 2,
+            run: 2,
+            max_peers: 8,
+            history,
+            resolution: Duration::from_nanos(1),
+        })
+        .unwrap();
+        b_restarted.on_durable(Write::Log, now - 100_000, now);
+        b_restarted.attach(1).unwrap();
+        b_restarted
+            .set_election(1, Duration::from_millis(5))
+            .unwrap();
+        for _ in 0..200 {
+            exchange_once(&mut a, &mut b_restarted, &mut now);
+            if a.observed_run(2) == Some(2) && matches!(a.trust(2), Some(Trust::Trusted { .. })) {
+                break;
+            }
+        }
+        assert_eq!(a.observed_run(2), Some(2));
+
+        // Caller records fresh pending work on run = 2 BEFORE polling `GroupHealth`!
+        health.note_pending(1, 2, now, &a).unwrap();
+
+        // First poll MUST emit Healthy (clearing run 1's Wedged) without wiping run 2's pending.
+        health.poll(now, &a, &mut changes);
+        assert_eq!(
+            changes,
+            vec![GroupChange {
+                group: 1,
+                peer: 2,
+                state: GroupState::Healthy,
+                at_ns: now,
+            }]
+        );
+        assert_eq!(health.state(1, 2), Some(GroupState::Healthy));
+
+        // Subsequent polls with no progress on run = 2 MUST detect Wedged on run = 2!
+        for _ in 0..200 {
+            exchange_once(&mut a, &mut b_restarted, &mut now);
+            health.poll(now, &a, &mut changes);
+            if health.state(1, 2) == Some(GroupState::Wedged) {
+                break;
+            }
+        }
+        assert_eq!(
+            health.state(1, 2),
+            Some(GroupState::Wedged),
+            "new run's pending work queued before poll must not be lost on recovery"
+        );
     }
 }

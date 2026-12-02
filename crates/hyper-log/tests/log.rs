@@ -4357,3 +4357,364 @@ fn a_write_sent_behind_a_refused_one_is_refused_too() {
     let view = log.view(1).unwrap().unwrap();
     assert_eq!((view.last, view.hard_state), (2, Some(hard(1, 2))));
 }
+
+/// Wraps a `SimFile` and injects a single one-shot bit flip on the first read overlapping
+/// `glitch_offset`, leaving subsequent reads (including uncached direct retries) clean.
+struct GlitchFile {
+    file: SimFile,
+    glitch_offset: u64,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl GlitchFile {
+    fn new(file: SimFile, glitch_offset: u64) -> Self {
+        Self {
+            file,
+            glitch_offset,
+            armed: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+}
+
+impl BlockFile for GlitchFile {
+    fn alignment(&self) -> Alignment {
+        self.file.alignment()
+    }
+
+    fn len(&self) -> Result<u64, hyper_block::DiskError> {
+        self.file.len()
+    }
+
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<(), hyper_block::DiskError> {
+        self.file.read_exact_at(buf, offset)?;
+        let end = offset.saturating_add(buf.len() as u64);
+        if self.glitch_offset >= offset
+            && self.glitch_offset < end
+            && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            let rel = usize::try_from(self.glitch_offset - offset).unwrap();
+            buf[rel] ^= 0xff;
+        }
+        Ok(())
+    }
+
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> Result<(), hyper_block::DiskError> {
+        self.file.write_all_at(buf, offset)
+    }
+
+    fn sync_data(&self) -> Result<(), hyper_block::DiskError> {
+        self.file.sync_data()
+    }
+}
+
+/// Copies `src`'s durable bytes into a fresh independent `SimFile`.
+fn clone_sim(src: &SimFile, seed: u64) -> SimFile {
+    let image = src.durable_image().unwrap();
+    let dst = sim(seed);
+    let align = dst.alignment();
+    let padded = align.up(image.len()).unwrap();
+    let mut buf = AlignedBuf::zeroed(padded, align).unwrap();
+    buf.extend_from_slice(&image).unwrap();
+    let bytes = buf.padded().unwrap();
+    dst.write_all_at(bytes, 0).unwrap();
+    dst.sync_data().unwrap();
+    dst
+}
+
+/// Finds the file offsets and headers of all valid frames in segment 0.
+fn segment0_frames(file: &SimFile) -> Vec<(u64, hyper_log::format::FrameHeader)> {
+    let align = file.alignment();
+    let len = file.len().unwrap();
+    let mut offset = AREA + BLOCK as u64;
+    let mut out = Vec::new();
+    while offset + BLOCK as u64 <= len {
+        let mut block = AlignedBuf::zeroed(BLOCK, align).unwrap();
+        block.set_len(BLOCK).unwrap();
+        file.read_exact_at(block.as_mut_slice(), offset).unwrap();
+        let Some(header) = hyper_log::format::FrameHeader::decode(block.as_slice()) else {
+            break;
+        };
+        let padded = align.up_u64(header.frame_len().unwrap() as u64).unwrap();
+        out.push((offset, header));
+        offset += padded;
+    }
+    out
+}
+
+/// Uncached D1 double-read rescues a simulated transient read flip on a valid tail frame
+/// (payload/CRC flip AND header-magic flip), incrementing `transient_reads` and never erasing
+/// valid tail data; a genuine persistent torn tail still fails both reads and gets erased.
+#[test]
+fn d1_double_read_rescues_transient_tail_flip_and_erases_genuine_torn_tail() {
+    let settings = config(16, 8);
+    let log = Log::create(sim(701), settings, ID).unwrap();
+    log.write(
+        1,
+        Update {
+            entries: Some(entries(1, &[1, 1])),
+            hard_state: Some(hard(1, 2)),
+            ..Update::default()
+        },
+    )
+    .unwrap();
+    log.write(
+        2,
+        Update {
+            entries: Some(entries(1, &[2])),
+            hard_state: Some(hard(2, 1)),
+            ..Update::default()
+        },
+    )
+    .unwrap();
+    let clean = closed(log);
+    let frames = segment0_frames(&clean);
+    let (tail_offset, _) = *frames.last().unwrap();
+
+    // 1) Transient bit flip in the tail frame's payload (triggers cached Found::Invalid -> direct retry).
+    let glitch = GlitchFile::new(
+        clone_sim(&clean, 711),
+        tail_offset + hyper_log::format::FRAME_HEADER_BYTES,
+    );
+    let (reopened, qr) = Log::open_quarantining(glitch, settings, ID).unwrap();
+    assert!(
+        qr.transient_reads >= 1,
+        "expected transient_reads >= 1, got {}",
+        qr.transient_reads
+    );
+    assert!(qr.quarantined.is_empty());
+    assert!(qr.recovery.damaged.is_empty());
+    let g2 = reopened.view(2).unwrap().unwrap();
+    assert_eq!(g2.last, 1);
+    assert_eq!(g2.hard_state, Some(hard(2, 1)));
+    let _ = reopened.close().unwrap();
+
+    // 2) Transient bit flip in the tail frame's header magic (triggers cached Found::End -> direct retry).
+    let glitch_hdr = GlitchFile::new(clone_sim(&clean, 712), tail_offset);
+    let (reopened, qr) = Log::open_quarantining(glitch_hdr, settings, ID).unwrap();
+    assert!(
+        qr.transient_reads >= 1,
+        "expected transient_reads >= 1 on header glitch, got {}",
+        qr.transient_reads
+    );
+    let g2 = reopened.view(2).unwrap().unwrap();
+    assert_eq!(g2.last, 1);
+    assert_eq!(g2.hard_state, Some(hard(2, 1)));
+    let _ = reopened.close().unwrap();
+
+    // 3) Genuine torn tail (persistent corruption on disk): both reads fail, transient_reads == 0,
+    // and erase() zeroes the torn tail block while preserving prior frames.
+    let torn = clean;
+    let mut block = AlignedBuf::zeroed(BLOCK, torn.alignment()).unwrap();
+    block.set_len(BLOCK).unwrap();
+    torn.read_exact_at(block.as_mut_slice(), tail_offset)
+        .unwrap();
+    block.as_mut_slice()[hyper_log::format::FRAME_HEADER_LEN] ^= 0xff;
+    torn.write_all_at(block.as_slice(), tail_offset).unwrap();
+    torn.sync_data().unwrap();
+    // Wipe persist slots so the torn frame is treated as unconfirmed tail rather than a confirmed
+    // damaged frame.
+    let zeros = AlignedBuf::zeroed(BLOCK * 2, torn.alignment()).unwrap();
+    let mut z = zeros;
+    z.set_len(BLOCK * 2).unwrap();
+    torn.write_all_at(z.as_slice(), 0).unwrap();
+    torn.sync_data().unwrap();
+
+    let (reopened, qr) = Log::open_quarantining(torn, settings, ID).unwrap();
+    assert_eq!(qr.transient_reads, 0);
+    assert!(qr.quarantined.is_empty());
+    // Group 1 from the earlier committed frame survives; group 2's torn tail was erased.
+    assert_eq!(reopened.view(1).unwrap().unwrap().last, 2);
+    assert!(reopened.view(2).unwrap().is_none());
+    let file = closed(reopened);
+    let mut check_block = AlignedBuf::zeroed(BLOCK, file.alignment()).unwrap();
+    check_block.set_len(BLOCK).unwrap();
+    file.read_exact_at(check_block.as_mut_slice(), tail_offset)
+        .unwrap();
+    assert!(
+        check_block.as_slice().iter().all(|&b| b == 0),
+        "torn tail block should be erased to zeros"
+    );
+}
+
+/// Mid-file frame-CRC failure strictly fails closed (`LogError::Damaged`) even under
+/// `Log::open_quarantining` (preventing Raft split-brain from dropped sibling votes), whereas
+/// inner `entry_crc` corruption inside a verified frame quarantines ONLY the affected group and
+/// preserves all sibling groups' HardState and entries.
+#[test]
+fn open_quarantining_fails_closed_on_mid_file_frame_crc_and_quarantines_single_group_entry_crc() {
+    let settings = config(16, 8);
+    let mut told_cfg = settings;
+    told_cfg.waits = Waits::Told;
+    let log = Log::create(sim(702), told_cfg, ID).unwrap();
+    // Put groups 1, 2, and 3 into a single shared frame (seq 1), then write a later frame (seq 2).
+    let p1 = log
+        .submit(
+            1,
+            Update {
+                entries: Some(entries(1, &[5])),
+                hard_state: Some(HardState {
+                    term: 5,
+                    vote: 2,
+                    commit: 1,
+                    held: None,
+                }),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    let p2 = log
+        .submit(
+            2,
+            Update {
+                entries: Some(entries(1, &[3, 3])),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    let p3 = log
+        .submit(
+            3,
+            Update {
+                entries: Some(entries(1, &[7])),
+                hard_state: Some(HardState {
+                    term: 7,
+                    vote: 1,
+                    commit: 1,
+                    held: None,
+                }),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+    log.cut().unwrap();
+    p1.wait().unwrap();
+    p2.wait().unwrap();
+    p3.wait().unwrap();
+    // Follow-up frame (seq 2) makes seq 1 strictly mid-file.
+    log.write(
+        1,
+        Update {
+            entries: Some(entries(2, &[5])),
+            hard_state: Some(HardState {
+                term: 5,
+                vote: 2,
+                commit: 2,
+                held: None,
+            }),
+            ..Update::default()
+        },
+    )
+    .unwrap();
+    let clean = closed(log);
+    let frames = segment0_frames(&clean);
+    assert!(frames.len() >= 3, "expected empty + seq 1 + seq 2 frames");
+    let (mid_offset, mid_hdr) = frames[1];
+    let align = clean.alignment();
+    let mid_padded = align.up(mid_hdr.frame_len().unwrap()).unwrap();
+
+    // 1) Mid-file outer frame-CRC corruption MUST fail closed even under `open_quarantining`.
+    let mid_crc_bad = clone_sim(&clean, 721);
+    let mut frame_buf = AlignedBuf::zeroed(mid_padded, align).unwrap();
+    frame_buf.set_len(mid_padded).unwrap();
+    mid_crc_bad
+        .read_exact_at(frame_buf.as_mut_slice(), mid_offset)
+        .unwrap();
+    frame_buf.as_mut_slice()[hyper_log::format::FRAME_HEADER_LEN] ^= 0x01;
+    mid_crc_bad
+        .write_all_at(frame_buf.as_slice(), mid_offset)
+        .unwrap();
+    mid_crc_bad.sync_data().unwrap();
+    let refused = Log::open_quarantining(mid_crc_bad, settings, ID);
+    assert!(
+        matches!(refused, Err(LogError::Damaged(_))),
+        "mid-file outer frame-CRC failure must fail closed"
+    );
+
+    // 2) Verified outer frame with group 2's inner `entry_crc` corrupted (outer header CRC
+    // recomputed cleanly): default `Log::open` fails closed, while `Log::open_quarantining`
+    // quarantines ONLY group 2 and preserves sibling groups 1 and 3 intact!
+    let inner_bad = clone_sim(&clean, 722);
+    let mut frame_buf = AlignedBuf::zeroed(mid_padded, align).unwrap();
+    frame_buf.set_len(mid_padded).unwrap();
+    inner_bad
+        .read_exact_at(frame_buf.as_mut_slice(), mid_offset)
+        .unwrap();
+    let payload_end = hyper_log::format::FRAME_HEADER_LEN + mid_hdr.payload_len as usize;
+    let payload = &frame_buf.as_slice()[hyper_log::format::FRAME_HEADER_LEN..payload_end];
+    let decoded = hyper_log::format::records(payload, mid_hdr.records).unwrap();
+    let g2_entry_offset = decoded
+        .iter()
+        .find_map(|rec| match rec {
+            hyper_log::format::Owned::Entries {
+                group: 2, entries, ..
+            } => Some(entries[1].at + hyper_log::format::ENTRY_HEADER_LEN),
+            _ => None,
+        })
+        .expect("group 2 entries in shared frame");
+    // Corrupt group 2's second entry payload byte (index 2) without changing length framing.
+    frame_buf.as_mut_slice()[hyper_log::format::FRAME_HEADER_LEN + g2_entry_offset] ^= 0x3c;
+    // Recompute outer frame CRC so the outer frame verifies cleanly.
+    let updated_header = hyper_log::format::Frame {
+        log: mid_hdr.log,
+        incarnation: mid_hdr.incarnation,
+        nonce: mid_hdr.nonce,
+        sequence: mid_hdr.sequence,
+        tail: mid_hdr.tail,
+        records: mid_hdr.records,
+        sealed: mid_hdr.sealed,
+    }
+    .header(&frame_buf.as_slice()[hyper_log::format::FRAME_HEADER_LEN..payload_end])
+    .unwrap();
+    frame_buf.as_mut_slice()[..hyper_log::format::FRAME_HEADER_LEN]
+        .copy_from_slice(&updated_header);
+    inner_bad
+        .write_all_at(frame_buf.as_slice(), mid_offset)
+        .unwrap();
+    inner_bad.sync_data().unwrap();
+
+    // Default Log::open still fails closed.
+    assert!(matches!(
+        Log::open(clone_sim(&inner_bad, 723), settings, ID),
+        Err(LogError::Damaged(_))
+    ));
+
+    // Opt-in Log::open_quarantining isolates group 2 and preserves sibling groups 1 and 3.
+    let (opened, qr) = Log::open_quarantining(inner_bad, settings, ID).unwrap();
+    assert_eq!(
+        qr.quarantined,
+        vec![hyper_log::QuarantinedGroup {
+            group: 2,
+            frame_sequence: mid_hdr.sequence,
+            index: 2,
+        }]
+    );
+    assert_eq!(qr.recovery.damaged, vec![2]);
+    // Group 2 is fenced and refused.
+    assert!(matches!(opened.view(2), Err(LogError::Damaged(_))));
+    // Sibling group 1 keeps its HardState (vote=2, term=5) and all entries from both frames.
+    let g1 = opened.view(1).unwrap().unwrap();
+    assert_eq!(
+        g1.hard_state,
+        Some(HardState {
+            term: 5,
+            vote: 2,
+            commit: 2,
+            held: None,
+        })
+    );
+    assert_eq!(g1.last, 2);
+    assert_eq!(opened.entries(1, 1, 3, u64::MAX).unwrap().len(), 2);
+    // Sibling group 3 keeps its HardState (vote=1, term=7) and entry intact.
+    let g3 = opened.view(3).unwrap().unwrap();
+    assert_eq!(
+        g3.hard_state,
+        Some(HardState {
+            term: 7,
+            vote: 1,
+            commit: 1,
+            held: None,
+        })
+    );
+    assert_eq!(g3.last, 1);
+    let _ = opened.close().unwrap();
+}

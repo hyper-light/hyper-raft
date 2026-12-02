@@ -479,6 +479,10 @@ pub(crate) struct Device<F> {
     /// A confirmation is made durable the first way alone, whatever the costs measured: under
     /// `Waits::Told`, whose caller decides every operation the device makes.
     steady: bool,
+    /// Opened via [`crate::Log::open_quarantining`]: sweeps skip inner `entry_crc`-corrupt records
+    /// of already-quarantined groups inside verified frames while still failing closed on any
+    /// framing error or unmoved live piece.
+    quarantining: bool,
 }
 
 /// A running mean of nanoseconds, of every sample since the log opened: no constant weighs them.
@@ -538,6 +542,7 @@ impl<F: BlockFile> Device<F> {
             mac: None,
             costs: Costs::default(),
             steady: false,
+            quarantining: false,
         }
     }
 
@@ -545,6 +550,13 @@ impl<F: BlockFile> Device<F> {
     /// never by what it measured, so its operations follow from its frames alone.
     pub(crate) fn steady(mut self, steady: bool) -> Self {
         self.steady = steady;
+        self
+    }
+
+    /// Enables quarantining record decode during segment sweeps when opened via
+    /// [`crate::Log::open_quarantining`].
+    pub(crate) fn quarantining(mut self, quarantining: bool) -> Self {
+        self.quarantining = quarantining;
         self
     }
 
@@ -929,8 +941,12 @@ impl<F: BlockFile> Device<F> {
             let body = bytes
                 .get(FRAME_HEADER_LEN..header.mac_at().unwrap_or(0))
                 .ok_or(LogError::Damaged("a frame shorter than its header says"))?;
-            let records = format::records(body, header.records)
-                .ok_or(LogError::Damaged("a verified frame does not decode"))?;
+            let records = if self.quarantining {
+                format::records_quarantining(body, header.records).map(|d| d.records)
+            } else {
+                format::records(body, header.records)
+            }
+            .ok_or(LogError::Damaged("a verified frame does not decode"))?;
             let base = offset
                 .checked_add(FRAME_HEADER_BYTES)
                 .ok_or(LogError::Damaged("an offset past u64"))?;

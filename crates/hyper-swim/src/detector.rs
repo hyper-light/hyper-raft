@@ -1824,6 +1824,18 @@ impl Detector {
         (lost as f64 + 0.5) / (lost as f64 + received as f64 + 1.0)
     }
 
+    /// Relays to ask for a probe whose direct deadline passed unanswered: the steady-state count
+    /// from the pair's measured loss ([`relay_count`]) widened by one additional relay per prior
+    /// direct miss in the current probe round, bounded by [`OUTSTANDING`] and `available`.
+    fn indirect_relay_count(&mut self, loss: f64, available: usize) -> usize {
+        let prior_misses = self.round_misses;
+        self.round_misses = self.round_misses.saturating_add(1);
+        let limit = OUTSTANDING.min(available);
+        relay_count(loss, limit)
+            .saturating_add(prior_misses)
+            .min(limit)
+    }
+
     /// Fills `requests` with the relays to ask for the period's probe (SWIM's indirect probe), and
     /// sets when the relay stage ends. Each relay judges its own leg to the target, by its own
     /// deadline for it, and with no answer by then it nacks (Lifeguard's nack, Dadgar et al.
@@ -1841,18 +1853,6 @@ impl Detector {
     /// every period bound, and every window drawn from it, stayed a second long (no anti-entropy
     /// exchange began in 1,000 periods of 1 ms round trips). With no relay to ask, nothing is due,
     /// and the period ends at the direct deadline.
-    /// Relays to ask for a probe whose direct deadline passed unanswered: the steady-state count
-    /// from the pair's measured loss ([`relay_count`]) widened by one additional relay per prior
-    /// direct miss in the current probe round, bounded by [`OUTSTANDING`] and `available`.
-    fn indirect_relay_count(&mut self, loss: f64, available: usize) -> usize {
-        let prior_misses = self.round_misses;
-        self.round_misses = self.round_misses.saturating_add(1);
-        let limit = OUTSTANDING.min(available);
-        relay_count(loss, limit)
-            .saturating_add(prior_misses)
-            .min(limit)
-    }
-
     fn request_indirect(&mut self, now_ns: u64, requests: &mut Vec<PingReq>) {
         let Some(mut probe) = self.probe else {
             return;
@@ -2440,19 +2440,21 @@ impl Detector {
     }
 
     /// Records an indirect acknowledgement that `target` answered this member's probe `nonce`
-    /// through `relay`, at `at_ns`: credits `relay`'s bounded relay-reliability tracking and then
-    /// handles the answer identically to [`Detector::on_indirect_ack`].
+    /// through `relay`, at `at_ns`: credits `relay`'s bounded relay-reliability tracking only when
+    /// `relay` was awaiting a response for the active probe `(target, nonce)`, and then handles
+    /// the answer identically to [`Detector::on_indirect_ack`].
     pub fn on_indirect_ack_from(&mut self, relay: HostId, target: HostId, nonce: u64, at_ns: u64) {
         let matching = self
             .probe
             .is_some_and(|probe| probe.target == target && probe.nonce == nonce);
         if matching {
+            let before = self.awaiting.len();
             self.awaiting.retain(|asked| *asked != relay);
-        }
-        if nonce < self.nonce
-            && let Some(peer) = self.peers.get_mut(&relay)
-        {
-            peer.relay.record_success();
+            if self.awaiting.len() < before
+                && let Some(peer) = self.peers.get_mut(&relay)
+            {
+                peer.relay.record_success();
+            }
         }
         self.on_indirect_ack(target, nonce, at_ns);
     }
@@ -6089,22 +6091,92 @@ mod tests {
             Some(&B),
             "recently nacking relay B ranked last"
         );
-        // A successful indirect ack from B clears its consecutive failure streak.
+        // Unsolicited ack after B already nacked `ping.nonce` must NOT clear B's failure streak.
         detector.on_indirect_ack_from(B, A, ping.nonce, world.now + 2);
         assert_eq!(
             detector.peers.get(&B).unwrap().relay.consecutive_failures,
-            0
+            1
         );
-        // After B recovers, C (0 failures) still outranks B (1/2 historical failure rate), while
-        // both outrank an overloaded relay d.
+        // Mark d overloaded and trigger a fresh indirect probe where B IS legitimately asked
+        // (burst widening asks C and B), then B's genuine indirect ack clears its failure streak.
         let _ = detector.on_extend(ExtendMessage {
             from: d,
             nonce: 0,
             witness: 1,
             overloaded: true,
         });
+        let ping2 = relays_asked_about(&mut detector, &mut world, A);
+        assert!(
+            world.requests.iter().any(|r| r.relay == B),
+            "widened probe asks B alongside C: {:?}",
+            world.requests
+        );
+        detector.on_indirect_ack_from(B, A, ping2.nonce, world.now + 1);
+        assert_eq!(
+            detector.peers.get(&B).unwrap().relay.consecutive_failures,
+            0
+        );
+        // After B recovers, C (0 failures) still outranks B (1/2 historical failure rate), while
+        // both outrank overloaded relay d.
         detector.rank_relays(A);
         assert_eq!(detector.relays, vec![C, B, d]);
+    }
+
+    /// Unsolicited or duplicate `on_indirect_ack_from` calls (wrong nonce, unasked relay, or
+    /// repeated ack for the same probe) must NOT credit a relay's reliability tracker.
+    #[test]
+    fn unsolicited_and_duplicate_indirect_ack_from_does_not_credit_relay() {
+        let d = HostId(5);
+        let peers = [A, B, C, d];
+        let mut detector = detector(&peers);
+        let mut world = World::new();
+        configured(&mut detector, &mut world, &peers);
+        for (host, x) in [(A, 0.0), (B, 1.0), (C, 2.0), (d, 10.0)] {
+            let mut coordinate = NetworkCoordinate::origin();
+            coordinate.position[0] = x;
+            coordinate.error = 0.05;
+            detector.learn_coordinate(host, Coordinate::Held(&coordinate));
+        }
+        let ping = relays_asked_about(&mut detector, &mut world, A);
+        let asked = world.requests[0].relay;
+        let unasked = [B, C, d]
+            .into_iter()
+            .find(|r| !world.requests.iter().any(|req| req.relay == *r))
+            .expect("at least one relay not asked");
+
+        // Give both relays a prior failure so any spurious credit would clear
+        // `consecutive_failures` or bump `samples`.
+        detector
+            .peers
+            .get_mut(&unasked)
+            .unwrap()
+            .relay
+            .record_failure();
+        let unasked_before = detector.peers.get(&unasked).unwrap().relay;
+        // 1) Unasked relay sending an ack for the active probe must NOT be credited.
+        detector.on_indirect_ack_from(unasked, A, ping.nonce, world.now + 1);
+        assert_eq!(detector.peers.get(&unasked).unwrap().relay, unasked_before);
+
+        // 2) Asked relay sending an ack for a stale/wrong nonce must NOT be credited.
+        detector
+            .peers
+            .get_mut(&asked)
+            .unwrap()
+            .relay
+            .record_failure();
+        let asked_before = detector.peers.get(&asked).unwrap().relay;
+        detector.on_indirect_ack_from(asked, A, ping.nonce.saturating_sub(1), world.now + 2);
+        assert_eq!(detector.peers.get(&asked).unwrap().relay, asked_before);
+
+        // 3) First legitimate ack from asked relay credits it once.
+        detector.on_indirect_ack_from(asked, A, ping.nonce, world.now + 3);
+        let asked_after_one = detector.peers.get(&asked).unwrap().relay;
+        assert_eq!(asked_after_one.consecutive_failures, 0);
+        assert_eq!(asked_after_one.samples, asked_before.samples + 1);
+
+        // 4) Duplicate second ack from the same relay for the same probe must NOT double-credit.
+        detector.on_indirect_ack_from(asked, A, ping.nonce, world.now + 4);
+        assert_eq!(detector.peers.get(&asked).unwrap().relay, asked_after_one);
     }
 
     /// Derived burst relay widening adds one extra relay per prior miss in the current probe round

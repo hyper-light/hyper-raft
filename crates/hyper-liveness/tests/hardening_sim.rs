@@ -274,6 +274,53 @@ impl Sim {
         self.world.wake(NodeId(node as u32), None).unwrap();
     }
 
+    fn restart(&mut self, node: usize, new_run: u64, groups_per_pair: u32, disk_apart: bool) {
+        let mut history = Exposure::new();
+        history.on_exposure(Duration::from_secs(3_600));
+        let local = (node as u64) + 1;
+        let mut liveness = Liveness::new(Settings {
+            local,
+            run: new_run,
+            max_peers: self.count + 2,
+            history,
+            resolution: Duration::from_nanos(1),
+        })
+        .unwrap();
+        liveness.set_disk_apart(disk_apart);
+        for other in 0..self.count {
+            if other != node {
+                let peer = (other as u64) + 1;
+                for _ in 0..groups_per_pair {
+                    liveness.attach(peer).unwrap();
+                }
+                liveness
+                    .set_election(peer, Duration::from_millis(5))
+                    .unwrap();
+            }
+        }
+        let now = self.now();
+        liveness.on_durable(Write::Log, now.saturating_sub(100 * US), now);
+        self.nodes[node] = Node {
+            liveness,
+            alive: true,
+            disk_stalled: false,
+            disk_busy_until: now,
+            liveness_flush_in_flight: false,
+            log_out: VecDeque::new(),
+            stalled_writes: Vec::new(),
+            timer_deadline: None,
+            suspicions: Vec::new(),
+            disk_slows: Vec::new(),
+            disk_caught_ups: Vec::new(),
+            beats_from: BTreeMap::new(),
+        };
+        self.submit_write(node, Write::Log);
+        self.world
+            .schedule(now + MS, NodeId(node as u32), Ev::PeriodicLog { node })
+            .unwrap();
+        self.poll_node(node);
+    }
+
     fn rearm(&mut self, node: usize) {
         if !self.nodes[node].alive {
             self.nodes[node].timer_deadline = None;
@@ -749,6 +796,122 @@ fn group_health_flags_one_wedged_group_without_suspecting_node_or_siblings() {
         .unwrap_or_else(|e| panic!("seed 0 twice failed: {e}"));
     for seed in 1..4 {
         run_group_health_single_wedged_group(Source::Seed(seed))
+            .unwrap_or_else(|e| panic!("seed {seed} failed: {e}"));
+    }
+}
+
+/// `GroupHealth` recovers cleanly across both peer detach/reattach (re-baselining `taken` so a
+/// wedged group is still detected promptly) and peer crash/restart (clearing stale pre-restart
+/// pending work to avoid false `Wedged` AND clearing a prior `Wedged` state back to `Healthy`).
+fn run_group_health_detach_reattach_and_restart(source: Source) -> Result<Record, SimError> {
+    let mut sim = Sim::new(source, 2, 2, false);
+    sim.run_until("pair configured", Sim::all_pairs_configured)?;
+
+    let mut health = GroupHealth::new(8).unwrap();
+    let mut changes: Vec<GroupChange> = Vec::with_capacity(8);
+
+    // Phase A (detach/reattach on same run): accumulate a high `taken`, record pending on
+    // group 1, detach & reattach (resetting `taken` to 0), and verify group 1 still transitions
+    // to `Wedged` well before `taken` climbs back past `old_taken`.
+    let target_taken = sim.nodes[0].liveness.report(2).unwrap().taken + 150;
+    sim.run_until("accumulate high taken before detach", |s| {
+        s.nodes[0].liveness.report(2).unwrap().taken >= target_taken
+    })?;
+    let old_taken = sim.nodes[0].liveness.report(2).unwrap().taken;
+    let now = sim.now();
+    health
+        .note_pending(1, 2, now, &sim.nodes[0].liveness)
+        .unwrap();
+    sim.nodes[0].liveness.detach(2).unwrap();
+    sim.nodes[0].liveness.detach(2).unwrap();
+    sim.nodes[1].liveness.detach(1).unwrap();
+    sim.nodes[1].liveness.detach(1).unwrap();
+    sim.nodes[0].liveness.attach(2).unwrap();
+    sim.nodes[0].liveness.attach(2).unwrap();
+    sim.nodes[1].liveness.attach(1).unwrap();
+    sim.nodes[1].liveness.attach(1).unwrap();
+    sim.nodes[0]
+        .liveness
+        .set_election(2, Duration::from_millis(5))
+        .unwrap();
+    sim.nodes[1]
+        .liveness
+        .set_election(1, Duration::from_millis(5))
+        .unwrap();
+    sim.rearm(0);
+    sim.rearm(1);
+
+    while health.state(1, 2) != Some(GroupState::Wedged) {
+        assert!(sim.step_one()?);
+        let now = sim.now();
+        health.poll(now, &sim.nodes[0].liveness, &mut changes);
+    }
+    let taken_at_wedge = sim.nodes[0].liveness.report(2).unwrap().taken;
+    assert!(
+        taken_at_wedge < old_taken,
+        "re-baselined wedge detection must fire before taken ({taken_at_wedge}) reaches pre-detach count ({old_taken})"
+    );
+
+    // Phase B (crash/restart): group 1 is currently Wedged, and group 2 has pending work from
+    // run 1 that has not yet wedged. Kill peer 2 past freshness, then restart peer 2 on run = 2.
+    let before_crash = sim.now();
+    health
+        .note_pending(2, 2, before_crash, &sim.nodes[0].liveness)
+        .unwrap();
+    assert_eq!(health.state(2, 2), Some(GroupState::Healthy));
+
+    let freshness_ns = u64::try_from(
+        sim.nodes[0]
+            .liveness
+            .report(2)
+            .unwrap()
+            .freshness
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap();
+    sim.kill(1);
+    let resume_at = before_crash + freshness_ns + 5 * MS;
+    sim.run_until("peer 2 suspected while down", |s| {
+        s.now() >= resume_at && matches!(s.nodes[0].liveness.trust(2), Some(Trust::Suspected))
+    })?;
+    sim.restart(1, 2, 2, false);
+
+    // Run until node 0 observes run = 2 and trusts peer 2 again: group 1 MUST emit Healthy
+    // (clearing prior Wedged) and group 2 MUST NEVER falsely flip Wedged!
+    let mut cleared_group1 = false;
+    while !(cleared_group1
+        && sim.nodes[0].liveness.observed_run(2) == Some(2)
+        && matches!(sim.nodes[0].liveness.trust(2), Some(Trust::Trusted { .. })))
+    {
+        assert!(sim.step_one()?);
+        let now = sim.now();
+        health.poll(now, &sim.nodes[0].liveness, &mut changes);
+        for &c in &changes {
+            if c.group == 1 && c.peer == 2 && c.state == GroupState::Healthy {
+                cleared_group1 = true;
+            }
+            assert_ne!(
+                (c.group, c.state),
+                (2, GroupState::Wedged),
+                "stale pre-restart pending on group 2 must never falsely trigger Wedged"
+            );
+        }
+    }
+    assert!(cleared_group1);
+    assert_eq!(health.state(1, 2), Some(GroupState::Healthy));
+    assert_eq!(health.state(2, 2), Some(GroupState::Healthy));
+    assert_eq!(health.wedged().count(), 0);
+
+    Ok(sim.world.finish())
+}
+
+#[test]
+fn group_health_handles_detach_reattach_and_peer_restart() {
+    twice(0, run_group_health_detach_reattach_and_restart)
+        .unwrap_or_else(|e| panic!("seed 0 twice failed: {e}"));
+    for seed in 1..4 {
+        run_group_health_detach_reattach_and_restart(Source::Seed(seed))
             .unwrap_or_else(|e| panic!("seed {seed} failed: {e}"));
     }
 }

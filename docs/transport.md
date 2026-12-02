@@ -2467,16 +2467,18 @@ Additive hooks upstreamed for multi-homed hosts, forwarding drivers and listener
 
 - **`LoadShedder` (`crates/hyper-transport/src/shed.rs`, `ShedDecision::{Admit, Shed}`,
   `ShedStats`):** opt-in, sans-io, timestamped overload shedding wired onto `Endpoint` via additive
-  methods (`set_load_shedder`, `shed_for`, `shed_active`, `clear_shed`, `load_shedder`) while
-  leaving `AdmissionLimits`, `Limits`, `Config` and `Refusal` unchanged. Inactive by default
-  (`shed_until: None`). Once armed for `duration`, non-critical traffic (`Classes::rank(class) >=
-  min_shed_rank.max(1)`) is refused with existing `Refusal::Busy` without occupying server exchange
-  slots or emitting `Event::Request`; highest-urgency traffic (`Classes::rank(class) == 0`, e.g.
-  consensus heartbeats and SWIM refutations) is unconditionally exempt. Shed state checks strictly
-  `now < shed_until` and auto-clears on clock advance even with zero intervening traffic.
+  methods (`set_load_shedder`, `shed_for`, `shed_active`, `clear_shed`, `load_shedder`,
+  `send_frame_at`) while leaving `AdmissionLimits`, `Limits`, `Config` and `Refusal` unchanged.
+  Inactive by default (`shed_until: None`). Once armed for `duration`, non-critical traffic
+  (`Classes::rank(class) >= min_shed_rank.max(1)`) is refused with existing `Refusal::Busy`
+  without occupying server exchange slots or emitting `Event::Request`; highest-urgency traffic
+  (`Classes::rank(class) == 0`, e.g. consensus heartbeats and SWIM refutations) is unconditionally
+  exempt. `Endpoint::poll_timeout()` includes `shed_until`, and shed state checks strictly
+  `now < shed_until`, so shedding auto-clears on clock advance even with zero intervening traffic.
 - **Shared backoff and storm-containment primitives:** `hyper_transport::spread` re-exports
-  `hyper_timing::backoff::spread` alongside `decorrelated_jitter`, `jitter_retry_after`,
-  `RetryBudget`, `CircuitBreaker` and `FailSlowGrader` (`docs/timing.md` §2.11).
+  `hyper_timing::backoff::spread`, while `decorrelated_jitter`, `jitter_retry_after`,
+  `RetryBudget`, `CircuitBreaker` and `FailSlowGrader` live in `hyper_timing`
+  (`docs/timing.md` §2.11).
 - **Deterministic simulation suite:** `crates/hyper-transport/tests/hardening_sim.rs` (`twice()`-
   checked over live `Endpoint` bursts, `LoadShedder` auto-expiry, storm containment and fail-slow
   grading).

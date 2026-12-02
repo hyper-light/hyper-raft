@@ -1125,7 +1125,13 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C, 
     /// When [`Endpoint::handle_timeout`] is next due.
     pub fn poll_timeout(&mut self) -> Option<Instant> {
         self.read_touched();
-        let first = self.deadlines.first().map(|(due, _)| *due);
+        let first = [
+            self.deadlines.first().map(|(due, _)| *due),
+            self.core.shedder.expiry(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         #[cfg(feature = "oracle")]
         self.check_deadlines(first);
         first
@@ -1388,10 +1394,10 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C, 
             .values()
             .filter_map(|exchange| exchange.carry.due())
             .min();
-        let visited = match (connections, exchanges) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let visited = [connections, exchanges, self.core.shedder.expiry()]
+            .into_iter()
+            .flatten()
+            .min();
         if visited != first {
             self.core.mismatches = self.core.mismatches.saturating_add(1);
         }
@@ -1762,8 +1768,42 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C, 
     }
 
     /// Queue `frame` of `kind` on `peer`'s lane `lane`, in order after the lane's earlier frames.
+    ///
+    /// Evaluates overload shedding against the endpoint's last observed `now` (updated by
+    /// [`Endpoint::handle_timeout`], [`Endpoint::handle_datagram`], [`Endpoint::send_frame_at`],
+    /// and other timestamped methods). Use [`Endpoint::send_frame_at`] when sending without a
+    /// preceding clock update.
     pub fn send_frame(
         &mut self,
+        peer: PeerId,
+        lane: crate::LaneId,
+        kind: C::Kind,
+        frame: &[u8],
+    ) -> Result<(), Refusal> {
+        let now = self.core.now;
+        self.send_frame_inner(now, peer, lane, kind, frame)
+    }
+
+    /// Queue `frame` of `kind` on `peer`'s lane `lane` at `now`, in order after the lane's earlier
+    /// frames.
+    ///
+    /// Advances the endpoint's clock if `now` is later and evaluates overload shedding against
+    /// `now` so an expired shed window clears immediately even with zero intervening peer traffic.
+    pub fn send_frame_at(
+        &mut self,
+        now: Instant,
+        peer: PeerId,
+        lane: crate::LaneId,
+        kind: C::Kind,
+        frame: &[u8],
+    ) -> Result<(), Refusal> {
+        self.core.now = self.core.now.max(now);
+        self.send_frame_inner(now, peer, lane, kind, frame)
+    }
+
+    fn send_frame_inner(
+        &mut self,
+        now: Instant,
         peer: PeerId,
         lane: crate::LaneId,
         kind: C::Kind,
@@ -1776,7 +1816,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C, 
         if length(frame.len()) > C::frame_bound(class) {
             return Err(Refusal::FrameBound);
         }
-        self.core.check_shed(self.core.now, class)?;
+        self.core.check_shed(now, class)?;
         let key = self.core.connection_of(peer).ok_or(Refusal::NotConnected)?;
         let mut conn = self.take(key).ok_or(Refusal::NotConnected)?;
         let queued = self.core.send_frame(

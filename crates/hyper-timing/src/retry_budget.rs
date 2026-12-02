@@ -548,11 +548,32 @@ impl CircuitBreaker {
     }
 
     fn trip(&mut self, now: Instant, delay: Duration) {
-        let until = now.checked_add(delay).unwrap_or(now);
+        let until = saturating_add_instant(now, delay);
         self.phase = Phase::Open { until };
         self.last_open_delay = Some(delay);
         self.trips = self.trips.saturating_add(1);
     }
+}
+
+/// Adds `delay` to `now`, saturating toward the maximum representable [`Instant`] when
+/// `now + delay` overflows the platform clock so extreme open cooldowns fail closed instead of
+/// expiring immediately back to `now`.
+fn saturating_add_instant(now: Instant, delay: Duration) -> Instant {
+    if let Some(target) = now.checked_add(delay) {
+        return target;
+    }
+    let mut best = now;
+    let mut step = delay;
+    while let Some(half) = step.checked_div(2) {
+        if half.is_zero() {
+            break;
+        }
+        step = half;
+        if let Some(next) = best.checked_add(step) {
+            best = next;
+        }
+    }
+    best
 }
 
 #[cfg(test)]
@@ -933,5 +954,29 @@ mod tests {
         assert_eq!(huge.try_retry(t0), Ok(()));
         huge.record_request(t0 + Duration::from_secs(1_000_000));
         assert!(huge.available(t0 + Duration::from_secs(1_000_000)) > 0);
+    }
+
+    #[test]
+    fn circuit_breaker_duration_max_saturates_and_fails_closed() {
+        let t0 = anchor();
+        let mut cb = CircuitBreaker::new(CircuitBreakerConfig {
+            failure_threshold: 1,
+            half_open_probes: 1,
+            recovery_threshold: 1,
+            open_base: Duration::MAX,
+            open_cap: Duration::MAX,
+        })
+        .unwrap();
+        cb.on_failure(t0);
+        match cb.state(t0) {
+            BreakerState::Open { until } => {
+                assert!(
+                    until > t0,
+                    "Duration::MAX open cooldown must saturate past now, not fail open"
+                );
+            }
+            other => panic!("expected BreakerState::Open, got {other:?}"),
+        }
+        assert!(matches!(cb.allow(t0), Err(BreakerRefusal::Open { .. })));
     }
 }

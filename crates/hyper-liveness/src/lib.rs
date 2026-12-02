@@ -861,6 +861,9 @@ impl Liveness {
         let pair = self.pairs.get_mut(&peer).ok_or(Refusal::UnknownPeer)?;
         if pair.corroborate(now_ns, kind) {
             self.next_wake = self.wake_after(self.last_poll_ns.unwrap_or(0));
+            if self.asked.is_some_and(|at| now_ns < at) {
+                self.asked = self.next_wake;
+            }
         }
         Ok(())
     }
@@ -1731,6 +1734,64 @@ mod tests {
             a.disk_slow(2),
             Some(true),
             "IndirectReachable corroboration must not mask DiskSlow"
+        );
+    }
+
+    /// Calling `note_corroboration` before the previously asked wake expires updates `self.asked`
+    /// alongside `self.next_wake`, so waking on time for the deferred deadline never falsely
+    /// inflates `latest_wake`.
+    #[test]
+    fn note_corroboration_before_asked_wake_does_not_inflate_latest_wake() {
+        let (mut a, mut b, mut now) = configured_pair(1, false);
+        // Record baseline lateness before corroboration.
+        let mut sink = Sink::default();
+        a.poll(now, &mut sink);
+        let baseline_late = a.latest_wake(now);
+
+        let Trust::Trusted { until_ns: point } = a.trust(2).unwrap() else {
+            panic!("expected Trusted peer 2");
+        };
+        let old_wake = a.wake().expect("expected scheduled wake");
+        assert!(old_wake > now);
+
+        // Keep `b` silent so `a`'s earliest wake is governed by peer 2's freshness / corroboration
+        // (and disable periodic sending wake interference by ensuring we pick the corroboration
+        // moment strictly before `old_wake`).
+        let _ = &mut b;
+        // Advance to just before `point` while keeping polls on time, so the sole next wake
+        // approaching is peer 2's suspicion deadline `point`.
+        while let Some(w) = a.wake() {
+            if w >= point {
+                break;
+            }
+            now = w;
+            a.on_durable(Write::Log, now.saturating_sub(50_000), now);
+            a.poll(now, &mut sink);
+        }
+        let asked_before = a.wake().expect("suspicion wake scheduled");
+        assert_eq!(asked_before, point);
+        let late_before = a.latest_wake(now);
+        assert_eq!(late_before, baseline_late);
+
+        // Corroborate strictly before `asked_before` (`corrob_at < asked_before`): wake defers
+        // past `point` to `new_wake`, and `self.asked` moves with it.
+        let corrob_at = asked_before.saturating_sub(1_000);
+        assert!(corrob_at >= now && corrob_at < asked_before);
+        a.note_corroboration(2, corrob_at, CorroborationKind::IndirectReachable)
+            .unwrap();
+        let deferred_wake = a.wake().expect("deferred wake scheduled");
+        assert!(
+            deferred_wake > asked_before,
+            "corroboration must defer wake past old deadline ({deferred_wake} <= {asked_before})"
+        );
+
+        // Waking right on time at `deferred_wake` must NOT inflate `latest_wake` by
+        // `deferred_wake - asked_before`.
+        a.poll(deferred_wake, &mut sink);
+        assert_eq!(
+            a.latest_wake(deferred_wake),
+            late_before,
+            "on-time poll at deferred corroboration wake must not inflate latest_wake"
         );
     }
 }

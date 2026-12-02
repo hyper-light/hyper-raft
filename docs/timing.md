@@ -2524,8 +2524,9 @@ constants and full backward wire/source compatibility:
   - `backoff::{spread, decorrelated_jitter, jitter_retry_after}`: overflow-free 128-bit jittered
     backoff and server `retry_after` spacing bounded by caller-measured `G` or RTT (Brooker, AWS
     Architecture Blog 2015). `spread` is re-exported at `hyper_transport::spread`.
-  - `retry_budget::{RetryBudget, RetryBudgetConfig, RetryRefusal}` and
-    `{CircuitBreaker, CircuitBreakerConfig, BreakerState, BreakerRefusal}`: allocation-free
+  - `retry_budget::{RetryBudget, RetryBudgetConfig, RetryBudgetError, RetryRefusal}` and
+    `{CircuitBreaker, CircuitBreakerConfig, CircuitBreakerError, BreakerState, BreakerRefusal}`:
+    allocation-free
     token-bucket retry amplification cap and per-peer `Closed -> Open -> HalfOpen` breaker driven
     strictly by caller `now: Instant`, with exponential or jittered open backoff (`on_failure`,
     `on_failure_jittered`).

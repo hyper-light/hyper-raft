@@ -39,6 +39,26 @@ pub struct ShedStats {
     pub activations: u64,
 }
 
+/// Adds `delay` to `now`, saturating toward the maximum representable [`Instant`] when
+/// `now + delay` overflows the platform clock so extreme durations fail closed instead of open.
+fn saturating_add_instant(now: Instant, delay: Duration) -> Instant {
+    if let Some(target) = now.checked_add(delay) {
+        return target;
+    }
+    let mut best = now;
+    let mut step = delay;
+    while let Some(half) = step.checked_div(2) {
+        if half.is_zero() {
+            break;
+        }
+        step = half;
+        if let Some(next) = best.checked_add(step) {
+            best = next;
+        }
+    }
+    best
+}
+
 /// Opt-in, sans-io overload shedder driven strictly by caller-passed `now: Instant`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadShedder {
@@ -98,7 +118,7 @@ impl LoadShedder {
             self.expire(now);
             return;
         }
-        let target = now.checked_add(duration).unwrap_or(now);
+        let target = saturating_add_instant(now, duration);
         if target <= now {
             return;
         }
@@ -682,5 +702,19 @@ mod tests {
             assert_eq!(a.oracle_mismatches(), 0);
             assert_eq!(b.oracle_mismatches(), 0);
         }
+    }
+
+    #[test]
+    fn load_shedder_duration_max_saturates_and_fails_closed() {
+        let t0 = anchor();
+        let mut shedder = LoadShedder::new();
+        shedder.shed_for(t0, Duration::MAX);
+        assert!(
+            shedder.active(t0),
+            "Duration::MAX shed must fail closed, not stay inactive"
+        );
+        assert!(shedder.expiry().is_some_and(|until| until > t0));
+        assert_eq!(shedder.decide_rank(1, t0), ShedDecision::Shed);
+        assert_eq!(shedder.decide_rank(0, t0), ShedDecision::Admit);
     }
 }

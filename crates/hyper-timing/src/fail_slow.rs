@@ -132,7 +132,7 @@ struct PeerState {
     peer: u64,
     phase: PeerPhase,
     sum_ns: u128,
-    samples: u32,
+    samples: u64,
 }
 
 impl PeerState {
@@ -226,6 +226,9 @@ fn sorted_median(sorted: &[u64]) -> Option<u64> {
 }
 
 fn exceeds_ratio(peer_ns: u64, median_ns: u64, (num, den): (u64, u64)) -> bool {
+    if median_ns == 0 {
+        return false;
+    }
     let lhs = u128::from(peer_ns).saturating_mul(u128::from(den));
     let rhs = u128::from(median_ns).saturating_mul(u128::from(num));
     lhs > rhs
@@ -354,6 +357,9 @@ impl FailSlowGrader {
     /// Returns `Some(summary)` when a window elapsed and at least `min_peers` peers recorded
     /// `min_samples` samples; returns `None` if the window has not yet elapsed or lacked enough
     /// qualified peers (in which case peer grades are preserved and the window rolls forward).
+    /// When `peer_median_ns == 0` (sub-resolution zero-latency baseline), no peer is judged slow
+    /// relative to the zero median so zero-baseline noise cannot trigger false `Suspect`/`Drain`
+    /// transitions.
     pub fn evaluate(&mut self, now: Instant) -> Option<FailSlowSummary> {
         if now.saturating_duration_since(self.window_start) < self.config.window {
             return None;
@@ -378,8 +384,9 @@ impl FailSlowGrader {
 
     fn compute_fleet_stats(&mut self) -> Option<(usize, u64, u64)> {
         self.scratch.clear();
+        let min_samples = u64::from(self.config.min_samples);
         for peer in &self.peers {
-            if peer.samples >= self.config.min_samples
+            if peer.samples >= min_samples
                 && let Some(mean) = peer.mean_ns()
             {
                 self.scratch.push(mean);
@@ -402,8 +409,9 @@ impl FailSlowGrader {
     fn apply_grades(&mut self, median_ns: u64) -> (usize, usize) {
         let mut suspect = 0usize;
         let mut drain = 0usize;
+        let min_samples = u64::from(self.config.min_samples);
         for peer in &mut self.peers {
-            if peer.samples >= self.config.min_samples
+            if peer.samples >= min_samples
                 && let Some(mean_ns) = peer.mean_ns()
             {
                 peer.phase = transition_phase(peer.phase, mean_ns, median_ns, &self.config);
@@ -786,5 +794,44 @@ mod tests {
         // Zero reallocations across all recorded windows.
         assert_eq!(grader.peers.capacity(), peers_cap);
         assert_eq!(grader.scratch.capacity(), scratch_cap);
+    }
+
+    #[test]
+    fn zero_median_baseline_never_triggers_false_suspect_or_drain() {
+        let t0 = anchor();
+        let w = Duration::from_secs(5);
+        let cfg = FailSlowConfig {
+            window: w,
+            slow_ratio: (3, 1),
+            stay_ratio: (2, 1),
+            consecutive_windows: 2,
+            min_samples: 2,
+            min_peers: 3,
+            max_peers: 4,
+        };
+        let mut grader = FailSlowGrader::new(cfg, t0).unwrap();
+
+        // Both [0ns, 0ns, 1ns] and [0ns, 0ns, 1ms] have peer_median_ns == 0: zero false transitions!
+        let cases = [
+            Duration::from_nanos(1),
+            Duration::from_nanos(1),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        ];
+        for (step, third_latency) in cases.into_iter().enumerate() {
+            let start = t0 + w * u32::try_from(step).unwrap();
+            feed_window(
+                &mut grader,
+                &[(1, Duration::ZERO), (2, Duration::ZERO), (3, third_latency)],
+                start + Duration::from_secs(1),
+            );
+            let summary = grader.evaluate(start + w).unwrap();
+            assert_eq!(summary.peer_median_ns, 0);
+            assert_eq!(summary.suspect, 0);
+            assert_eq!(summary.drain, 0);
+            for peer in 1..=3 {
+                assert_eq!(grader.grade(peer), Some(FailSlowGrade::Healthy));
+            }
+        }
     }
 }

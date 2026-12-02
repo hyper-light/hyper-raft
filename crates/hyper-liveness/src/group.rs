@@ -84,24 +84,73 @@ struct Pending {
 struct Entry {
     state: GroupState,
     pending: Option<Pending>,
+    /// Last observed monotonic peer incarnation (`Liveness::observed_run`), used to detect peer
+    /// restarts and clear stale pending/wedged state from a previous process run.
+    run: Option<u64>,
     /// RFC 6298 tail over healthy progress completions of this `(group, peer)`.
     progress_tail: FlushTail,
 }
 
+/// Outcome of comparing a peer's currently observed incarnation against an entry's stored run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunCheck {
+    /// Same incarnation (or no incarnation observed yet); proceed with wedge judgement.
+    Same,
+    /// Peer restarted on a new incarnation; stale pending work was cleared and `Option` carries
+    /// `Some(GroupState::Healthy)` if a prior [`GroupState::Wedged`] state was cleared.
+    Restarted(Option<GroupState>),
+}
+
 impl Entry {
-    /// Evaluates whether this entry transitions to [`GroupState::Wedged`] at `now_ns` given the
-    /// peer's live node-pair state.
+    /// Checks whether `observed` reflects a new peer incarnation, clearing stale pending work and
+    /// recovering any prior [`GroupState::Wedged`] state on restart.
+    fn check_run(&mut self, observed: Option<u64>) -> RunCheck {
+        let Some(current) = observed else {
+            return RunCheck::Same;
+        };
+        match self.run {
+            Some(prev) if prev != current => {
+                self.run = Some(current);
+                self.pending = None;
+                let transition = if self.state == GroupState::Wedged {
+                    self.state = GroupState::Healthy;
+                    Some(GroupState::Healthy)
+                } else {
+                    None
+                };
+                RunCheck::Restarted(transition)
+            }
+            None => {
+                self.run = Some(current);
+                RunCheck::Same
+            }
+            Some(_) => RunCheck::Same,
+        }
+    }
+
+    /// Evaluates whether this entry transitions between [`GroupState::Healthy`] and
+    /// [`GroupState::Wedged`] at `now_ns` given the peer's live node-pair state.
     fn judge(&mut self, peer: PeerId, now_ns: u64, liveness: &Liveness) -> Option<GroupState> {
+        if let RunCheck::Restarted(transition) = self.check_run(liveness.observed_run(peer)) {
+            return transition;
+        }
         if self.state == GroupState::Wedged {
             return None;
         }
-        let pending = self.pending?;
+        let pending = self.pending.as_mut()?;
         if !matches!(liveness.trust(peer), Some(Trust::Trusted { .. })) {
             return None;
         }
         let report = liveness.report(peer)?;
         let freshness = report.freshness?;
-        if report.taken <= pending.taken {
+        // A detach/reattach recreates the peer's pair with `taken` reset to 0: re-baseline
+        // immediately so the next fresh heartbeat proves liveness instead of waiting for `taken`
+        // to catch up to the pre-detach count.
+        if report.taken < pending.taken {
+            pending.taken = report.taken;
+            return None;
+        }
+        if report.taken == pending.taken {
             return None;
         }
         let granularity = liveness.granularity().unwrap_or(Duration::ZERO);
@@ -191,6 +240,23 @@ impl GroupHealth {
         let Some(entry) = self.entries.get_mut(&(group, peer)) else {
             return Ok(());
         };
+        let observed_run = liveness.observed_run(peer);
+        let restarted = match (entry.run, observed_run) {
+            (Some(prev), Some(current)) => prev != current,
+            (None, Some(current)) => {
+                entry.run = Some(current);
+                false
+            }
+            _ => false,
+        };
+        // If the peer restarted while Healthy, replace any stale pre-restart pending wait and
+        // anchor the new run. While Wedged, keep the old run so `poll` emits Healthy on restart.
+        if restarted && entry.state == GroupState::Healthy {
+            entry.run = observed_run;
+            let taken = liveness.report(peer).map_or(0, |report| report.taken);
+            entry.pending = Some(Pending { since_ns, taken });
+            return Ok(());
+        }
         match entry.pending.as_mut() {
             Some(pending) => {
                 pending.since_ns = pending.since_ns.min(since_ns);
@@ -524,5 +590,118 @@ mod tests {
             Some(GroupState::Healthy),
             "node crash is handled by Liveness, not flagged as wedged-on-live-node"
         );
+    }
+
+    /// Detaching and reattaching a peer resets `Pair::taken` to 0: `GroupHealth` re-baselines
+    /// `pending.taken` immediately instead of waiting for `taken` to climb back past the old count.
+    #[test]
+    fn group_health_rebaselines_taken_after_detach_reattach() {
+        let (mut a, mut b, mut now) = configured_pair(1);
+        // Accumulate a large pre-detach `taken` count so any failure to re-baseline would blind
+        // `GroupHealth` for hundreds of heartbeats after reattach.
+        for _ in 0..250 {
+            exchange_once(&mut a, &mut b, &mut now);
+        }
+        let old_taken = a.report(2).unwrap().taken;
+        assert!(
+            old_taken >= 200,
+            "expected high pre-detach taken count, got {old_taken}"
+        );
+
+        let mut health = GroupHealth::new(4).unwrap();
+        health.note_pending(1, 2, now, &a).unwrap();
+
+        // Detach and reattach peer 2 on both sides (same run = 1), resetting `report.taken` to 0.
+        a.detach(2).unwrap();
+        b.detach(1).unwrap();
+        a.attach(2).unwrap();
+        b.attach(1).unwrap();
+        a.set_election(2, Duration::from_millis(5)).unwrap();
+        b.set_election(1, Duration::from_millis(5)).unwrap();
+
+        let mut changes = Vec::new();
+        for _ in 0..400 {
+            exchange_once(&mut a, &mut b, &mut now);
+            health.poll(now, &a, &mut changes);
+            if health.state(1, 2) == Some(GroupState::Wedged) {
+                break;
+            }
+        }
+        assert_eq!(health.state(1, 2), Some(GroupState::Wedged));
+        assert!(
+            a.report(2).unwrap().taken < old_taken,
+            "must detect wedge well before taken ({}) climbs back past pre-detach count ({old_taken})",
+            a.report(2).unwrap().taken
+        );
+    }
+
+    /// A peer restart (`observed_run` advancing) clears stale pre-restart `pending` work so the
+    /// group does not falsely flip `Wedged`, AND clears a prior `Wedged` state back to `Healthy`.
+    #[test]
+    fn group_health_clears_pending_and_wedged_on_peer_restart() {
+        let (mut a, mut b, mut now) = configured_pair(2);
+        let mut health = GroupHealth::new(8).unwrap();
+        // Drive group 1 into `GroupState::Wedged` on peer 2 (run = 1), while group 2 has fresh
+        // pending work that has not yet wedged.
+        health.note_pending(1, 2, now, &a).unwrap();
+        let mut changes = Vec::new();
+        for _ in 0..200 {
+            exchange_once(&mut a, &mut b, &mut now);
+            health.poll(now, &a, &mut changes);
+            if health.state(1, 2) == Some(GroupState::Wedged) {
+                break;
+            }
+        }
+        assert_eq!(health.state(1, 2), Some(GroupState::Wedged));
+        health.note_pending(2, 2, now, &a).unwrap();
+        assert_eq!(health.state(2, 2), Some(GroupState::Healthy));
+
+        // Peer 2 crashes for longer than freshness and restarts on run = 2.
+        let freshness_ns = a.report(2).unwrap().freshness.unwrap().as_nanos() as u64;
+        now += freshness_ns + 10 * MS;
+        let mut history = Exposure::new();
+        history.on_exposure(Duration::from_secs(3_600));
+        let mut b_restarted = Liveness::new(Settings {
+            local: 2,
+            run: 2,
+            max_peers: 8,
+            history,
+            resolution: Duration::from_nanos(1),
+        })
+        .unwrap();
+        b_restarted.on_durable(Write::Log, now - 100_000, now);
+        b_restarted.attach(1).unwrap();
+        b_restarted.attach(1).unwrap();
+        b_restarted
+            .set_election(1, Duration::from_millis(5))
+            .unwrap();
+
+        // Exchange heartbeats so `a` observes peer 2's new run = 2.
+        let mut cleared_group1 = false;
+        for _ in 0..200 {
+            exchange_once(&mut a, &mut b_restarted, &mut now);
+            health.poll(now, &a, &mut changes);
+            for &c in &changes {
+                if c.group == 1 && c.peer == 2 && c.state == GroupState::Healthy {
+                    cleared_group1 = true;
+                }
+                assert_ne!(
+                    (c.group, c.state),
+                    (2, GroupState::Wedged),
+                    "stale pre-restart pending on group 2 must NEVER falsely trigger Wedged"
+                );
+            }
+            if cleared_group1 && matches!(a.trust(2), Some(Trust::Trusted { .. })) {
+                break;
+            }
+        }
+        assert_eq!(a.observed_run(2), Some(2));
+        assert!(
+            cleared_group1,
+            "peer restart must emit GroupState::Healthy for previously wedged group 1"
+        );
+        assert_eq!(health.state(1, 2), Some(GroupState::Healthy));
+        assert_eq!(health.state(2, 2), Some(GroupState::Healthy));
+        assert!(health.wedged().next().is_none());
     }
 }

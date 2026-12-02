@@ -907,3 +907,141 @@ fn fail_slow_grader_drains_outlier_and_ignores_uniform_fleet_slowdown() {
             .unwrap_or_else(|e| panic!("seed {seed} failed: {e}"));
     }
 }
+
+/// `Endpoint::poll_timeout()` includes `shed_until`, and with ZERO intervening peer traffic:
+/// - `handle_timeout(shed_until)` expires shedding so both `send_frame` and `release_lane`
+///   immediately admit non-critical work;
+/// - `send_frame_at(shed_until, ...)` immediately admits non-critical work even without an
+///   intervening `handle_timeout`.
+fn run_shed_poll_timeout_and_send_frame_at_sim(
+    source: Source,
+    certs: &CertBundle,
+) -> Result<Record, SimError> {
+    let mut sim = PairSim::new(source, certs);
+    let now = sim.now();
+    sim.client.connect(now, 2, sim.addr_server).unwrap();
+    sim.pump_until_quiet()?;
+    sim.client_events.clear();
+    sim.server_events.clear();
+
+    // 1) Hold inbound lane 1 on the server and queue a bulk Snapshot frame onto it before shedding.
+    sim.server.hold_lane(1, 1).unwrap();
+    sim.client
+        .send_frame(2, 1, Kind::Snapshot, b"queued-before-shed")
+        .unwrap();
+    sim.pump_until_quiet()?;
+    assert!(
+        sim.server_events
+            .iter()
+            .all(|ev| !matches!(ev, Event::Frame { .. })),
+        "held lane 1 must buffer Snapshot until release_lane"
+    );
+
+    // 2) Arm shedding on the server for 50ms (well before QUIC's 30s idle timeout): poll_timeout()
+    // MUST report <= shed_until so an idle driver wakes right at expiry!
+    let arm_at = sim.now();
+    let shed_dur = Duration::from_millis(50);
+    let shed_until = arm_at + shed_dur;
+    sim.server.shed_for(arm_at, shed_dur);
+    let srv_timeout = sim.server.poll_timeout().expect("server timeout scheduled");
+    assert!(
+        srv_timeout <= shed_until,
+        "poll_timeout ({srv_timeout:?}) must be <= shed_until ({shed_until:?})"
+    );
+    assert!(sim.server.shed_active(arm_at));
+
+    // Fire handle_timeout at shed_until with ZERO intervening peer datagrams, then call
+    // release_lane(1, 1): the held bulk Snapshot frame MUST be admitted (not dropped as shed)!
+    sim.server.handle_timeout(shed_until);
+    assert!(!sim.server.shed_active(shed_until));
+    sim.server.release_lane(1, 1).unwrap();
+    sim.drain_events();
+    let mut admitted_held = false;
+    for ev in sim.server_events.drain(..) {
+        if let Event::Frame {
+            kind: Kind::Snapshot,
+            frame,
+            ..
+        } = ev
+        {
+            admitted_held = true;
+            sim.server.release(frame);
+        }
+    }
+    assert!(
+        admitted_held,
+        "release_lane after handle_timeout(shed_until) with zero traffic must admit held frame"
+    );
+
+    // 3) Arm shedding on the client for 50ms: poll_timeout() <= shed_until, send_frame and
+    // send_frame_at refuse non-critical work before expiry while rank == 0 passes; then with zero
+    // traffic, handle_timeout(shed_until) makes send_frame succeed immediately!
+    let client_arm = shed_until;
+    let client_until = client_arm + shed_dur;
+    sim.client.shed_for(client_arm, shed_dur);
+    let cli_timeout = sim.client.poll_timeout().expect("client timeout scheduled");
+    assert!(
+        cli_timeout <= client_until,
+        "client poll_timeout ({cli_timeout:?}) must be <= shed_until ({client_until:?})"
+    );
+    assert_eq!(
+        sim.client.send_frame(2, 1, Kind::Snapshot, b"shed-1"),
+        Err(Refusal::Busy)
+    );
+    assert_eq!(
+        sim.client.send_frame_at(
+            client_arm + Duration::from_millis(10),
+            2,
+            1,
+            Kind::Snapshot,
+            b"shed-2"
+        ),
+        Err(Refusal::Busy)
+    );
+    sim.client
+        .send_frame_at(
+            client_arm + Duration::from_millis(10),
+            2,
+            0,
+            Kind::Append,
+            b"critical-during-shed",
+        )
+        .unwrap();
+    // Path A: handle_timeout(client_until) clears shedder with zero traffic -> send_frame succeeds!
+    sim.client.handle_timeout(client_until);
+    assert!(!sim.client.shed_active(client_until));
+    sim.client
+        .send_frame(2, 1, Kind::Snapshot, b"admitted-after-timeout")
+        .unwrap();
+
+    // Path B: re-arm shedding, then call send_frame_at(client_until2, ...) directly WITHOUT
+    // calling handle_timeout -> must immediately admit non-critical work and clear shedding!
+    let client_until2 = client_until + shed_dur;
+    sim.client.shed_for(client_until, shed_dur);
+    assert!(sim.client.shed_active(client_until));
+    sim.client
+        .send_frame_at(client_until2, 2, 1, Kind::Snapshot, b"admitted-by-send-at")
+        .unwrap();
+    assert!(!sim.client.shed_active(client_until2));
+
+    #[cfg(feature = "oracle")]
+    {
+        assert_eq!(sim.client.oracle_mismatches(), 0);
+        assert_eq!(sim.server.oracle_mismatches(), 0);
+    }
+
+    Ok(sim.world.finish())
+}
+
+#[test]
+fn load_shedder_poll_timeout_send_frame_at_and_release_lane_recover_without_traffic() {
+    let certs = CertBundle::generate();
+    twice(0, |source| {
+        run_shed_poll_timeout_and_send_frame_at_sim(source, &certs)
+    })
+    .unwrap_or_else(|e| panic!("seed 0 twice failed: {e}"));
+    for seed in 1..4 {
+        run_shed_poll_timeout_and_send_frame_at_sim(Source::Seed(seed), &certs)
+            .unwrap_or_else(|e| panic!("seed {seed} failed: {e}"));
+    }
+}

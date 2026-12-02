@@ -3263,3 +3263,158 @@ fn compact_between_lagging_refusal_and_drive_still_serves_snapshot_without_propo
     let metadata = sent.snapshot.unwrap().metadata.unwrap();
     assert!(metadata.index >= compacted.index);
 }
+
+/// 2 data voters + 1 `Witness`:
+/// - Elects a data-voter leader and commits entries; witness persists WAL & advances `applied()`,
+///   but NEVER calls `StateMachine::apply`.
+/// - Survives 1 data-voter crash (quorum of surviving data voter + witness commits & elects data
+///   voter; witness is NEVER elected).
+/// - Leadership transfer (`MsgTransferLeader`) skips the witness.
+/// - Compaction & snapshot delivery to a lagging witness advances WAL start and `applied()`
+///   cleanly without mutating user state or retaining bogus user snapshots, and witness reopens
+///   cleanly from its compacted WAL.
+#[test]
+fn two_data_voters_and_one_witness_survives_crash_never_elects_or_applies_witness() {
+    let make = |id: u64, is_witness: bool| -> Sim {
+        let mut s = settings(id, id);
+        s.core.witness = is_witness;
+        let mut r = Replica::open(
+            &s,
+            SimStore::new(4),
+            Kv::new(voters(&[1, 2, 3]), false),
+            Unbounded,
+        )
+        .unwrap();
+        if !is_witness {
+            r.set_peer_witness(3, true).unwrap();
+        }
+        r
+    };
+    let mut rs = [make(1, false), make(2, false), make(3, true)];
+    assert!(rs[2].is_witness());
+    assert!(!rs[2].core().raft.promotable());
+    assert!(matches!(
+        rs[2].campaign(),
+        Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable))
+    ));
+
+    // Helper delivering messages among live member indices (0-based).
+    let deliver = |rs: &mut [Sim; 3], live: &[usize]| {
+        for _ in 0..2_000 {
+            let mut sent = Vec::new();
+            for &i in live {
+                sent.append(&mut pump(&mut rs[i]).messages);
+            }
+            if sent.is_empty() {
+                return;
+            }
+            for m in sent {
+                let to = usize::try_from(m.to).unwrap() - 1;
+                if live.contains(&to) {
+                    let _ = rs[to].step(m);
+                }
+            }
+        }
+        panic!("cluster with live {live:?} never rested");
+    };
+
+    // 1) Elect data voter 1 and commit entries across [1, 2, 3].
+    rs[0].campaign().unwrap();
+    deliver(&mut rs, &[0, 1, 2]);
+    assert!(rs[0].is_leader());
+    assert!(!rs[2].is_leader());
+    for i in 1..=5u64 {
+        rs[0]
+            .propose(Vec::new(), format!("v{i}").into_bytes())
+            .unwrap();
+        deliver(&mut rs, &[0, 1, 2]);
+    }
+    let committed = rs[0].applied().index;
+    assert!(committed >= 6);
+    assert_eq!(rs[1].applied().index, committed);
+    assert_eq!(rs[2].applied().index, committed);
+    // Data voters applied entries to their Kv state machine; witness NEVER called StateMachine::apply.
+    assert!(rs[0].machine().now.entries.len() >= 5);
+    assert!(rs[1].machine().now.entries.len() >= 5);
+    assert!(
+        rs[2].machine().now.entries.is_empty(),
+        "witness must never call StateMachine::apply"
+    );
+
+    // 2) Attempting leadership transfer to witness 3 is ignored.
+    rs[0].transfer(3).unwrap();
+    deliver(&mut rs, &[0, 1, 2]);
+    assert!(rs[0].is_leader());
+    assert!(!rs[2].is_leader());
+
+    // 3) Crash data voter 2: leader 1 + witness 3 maintain quorum and commit new entries.
+    rs[0].propose(Vec::new(), b"while-2-down".to_vec()).unwrap();
+    deliver(&mut rs, &[0, 2]);
+    let after_crash = rs[0].applied().index;
+    assert!(after_crash > committed);
+    assert_eq!(rs[2].applied().index, after_crash);
+    assert!(rs[2].machine().now.entries.is_empty());
+
+    // 4) Recover data voter 2, catch it up, then crash data voter 1: voter 2 elects with witness 3.
+    rs[0].restarted(2).unwrap();
+    deliver(&mut rs, &[0, 1, 2]);
+    assert_eq!(rs[1].applied().index, after_crash);
+    rs[1].suspect(1).unwrap();
+    rs[2].suspect(1).unwrap();
+    rs[1].campaign().unwrap();
+    deliver(&mut rs, &[1, 2]);
+    assert!(rs[1].is_leader());
+    assert!(!rs[2].is_leader());
+    rs[1].propose(Vec::new(), b"led-by-2".to_vec()).unwrap();
+    deliver(&mut rs, &[1, 2]);
+    assert!(rs[2].applied().index > after_crash);
+    assert!(rs[2].machine().now.entries.is_empty());
+
+    // 5) Leader 2 advances & compacts while witness 3 is offline, then witness 3 reconnects and
+    // receives MsgSnapshot cleanly without mutating user state or holding a user-state snapshot.
+    rs[1].restarted(1).unwrap();
+    deliver(&mut rs, &[0, 1]);
+    for i in 0..6u64 {
+        rs[1]
+            .propose(Vec::new(), format!("post-compact-{i}").into_bytes())
+            .unwrap();
+        deliver(&mut rs, &[0, 1]);
+    }
+    assert!(rs[1].compact(0, now(), waker()).unwrap());
+    deliver(&mut rs, &[0, 1]);
+    let leader_applied = rs[1].applied().index;
+    // Reconnect witness 3: leader 2 sends MsgSnapshot.
+    rs[1].restarted(3).unwrap();
+    deliver(&mut rs, &[0, 1, 2]);
+    assert_eq!(rs[2].applied().index, leader_applied);
+    assert!(rs[2].machine().now.entries.is_empty());
+    assert_eq!(rs[2].machine().durable().index, 0);
+    assert_eq!(
+        hyper_raft::Storage::snapshot(rs[2].core().store(), 0, 1),
+        Err(StorageError::SnapshotTemporarilyUnavailable)
+    );
+    // Calling compact() on a witness is a safe no-op that never produces a snapshot.
+    assert!(!rs[2].compaction_due(Compaction { expansion: 0 }));
+    assert!(!rs[2].compact(0, now(), waker()).unwrap());
+    assert_eq!(
+        hyper_raft::Storage::snapshot(rs[2].core().store(), 0, 1),
+        Err(StorageError::SnapshotTemporarilyUnavailable)
+    );
+
+    // 6) Reopen witness 3 from its compacted WAL (view.start.index > 0): must succeed cleanly
+    // without StartPastMachine.
+    let witness_log = rs[2].log().clone();
+    assert!(witness_log.view().unwrap().start.index > 0);
+    let mut reopen_settings = settings(3, 3);
+    reopen_settings.core.witness = true;
+    let reopened = Replica::open(
+        &reopen_settings,
+        witness_log,
+        Kv::new(voters(&[1, 2, 3]), false),
+        Unbounded,
+    )
+    .unwrap();
+    assert!(reopened.is_witness());
+    assert!(!reopened.core().raft.promotable());
+    assert!(reopened.applied().index > 0);
+}

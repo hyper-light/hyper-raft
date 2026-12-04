@@ -908,3 +908,51 @@ fn group_store_steady_state_reuses_evicted_entry_buffers_and_encode_entry_into_m
         .collect();
     assert_eq!(committed, payloads);
 }
+
+#[test]
+fn group_log_two_x_slack_guard_and_store_shrink_spares() {
+    let log = Log::create(sim_file(100), config(16, 128), 1).unwrap();
+    let mut store = GroupStore::claim(&log, 1).unwrap();
+    let (waker, woken) = store_waker();
+
+    // Write large (512 B) entries through a tiny group cache (128 B) so Mirror evicts old 512 B
+    // buffers into `GroupLog`'s spare pool cleanly.
+    let large = entries_of(1, 4, 512);
+    store.submit(&write_of(1, &large), &waker).unwrap();
+    answer_of(&mut store, &woken);
+
+    // Calling `shrink_spares` through `LogStore` drops pooled spares without harming reads or writes.
+    LogStore::shrink_spares(&mut store);
+    let mut read = Vec::new();
+    store.entries(1, 5, u64::MAX, &mut read).unwrap();
+    assert_eq!(read, large);
+
+    // On a direct `GroupLog`, a pooled large entry must not be handed to a tiny allocation (2x
+    // slack cap), and `shrink_spares` drains any pooled spares so the next take allocates cleanly.
+    let mut group = log.group(2).unwrap();
+    let big = hyper_log::Update {
+        entries: Some(hyper_log::Entries {
+            first: 1,
+            entries: (0..4)
+                .map(|_| hyper_log::Entry {
+                    term: 1,
+                    bytes: vec![0xcd; 512],
+                })
+                .collect(),
+        }),
+        ..hyper_log::Update::default()
+    };
+    let parts = group.parts(big).unwrap();
+    for p in parts {
+        group.write(p).unwrap();
+    }
+    let tiny = group.take_entry_buf(16);
+    assert!(
+        tiny.capacity() <= 32,
+        "16-byte entry must not receive 512 B evicted slab (cap={})",
+        tiny.capacity()
+    );
+    group.shrink_spares();
+    let after_shrink = group.take_entry_buf(512);
+    assert_eq!(after_shrink.capacity(), 512);
+}

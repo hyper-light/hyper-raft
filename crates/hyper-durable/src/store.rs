@@ -343,6 +343,10 @@ pub trait LogStore {
     /// the replica's budget counts with what it holds itself.
     fn kept_bytes(&self) -> u64;
 
+    /// Drops any spare entry byte buffers pooled inside the store so memory pressure can reclaim
+    /// them alongside [`hyper_raft::Raft::trim`].
+    fn shrink_spares(&mut self) {}
+
     /// [`LogStore::entries`] as the core reads them (`docs/durable.md` §8): a store that catches
     /// members up off the replica's thread ([`LogStore::catch_up`]) answers
     /// `LogTemporarilyUnavailable` for a member's page it does not hold in memory, and reads it

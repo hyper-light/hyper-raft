@@ -140,6 +140,10 @@ impl<'a> StackWriter<'a> {
     fn put_i64(&mut self, value: i64) {
         self.put_slice(&value.to_le_bytes());
     }
+    #[cfg(test)]
+    fn remaining(&self) -> usize {
+        self.dst.len()
+    }
 }
 
 /// A value the format writes as a record.
@@ -362,6 +366,14 @@ fn take_transition(value: u8) -> Result<ConfChangeTransition, DecodeError> {
     }
 }
 
+fn write_entry_fields(entry: &Entry, w: &mut StackWriter<'_>) {
+    w.put_byte(entry.entry_type.byte());
+    w.put_u64(entry.term);
+    w.put_u64(entry.index);
+    w.put_u32(entry.data.len());
+    w.put_u32(entry.context.len());
+}
+
 impl Record for Entry {
     /// The kind byte `docs/raft.md` §3.1 gives this record. Format.
     const KIND: u8 = 2;
@@ -373,11 +385,7 @@ impl Record for Entry {
     fn put_body(&self, out: &mut Vec<u8>) {
         let mut hdr = [0u8; ENTRY_FIXED_BYTES];
         let mut w = StackWriter::new(&mut hdr);
-        w.put_byte(self.entry_type.byte());
-        w.put_u64(self.term);
-        w.put_u64(self.index);
-        w.put_u32(self.data.len());
-        w.put_u32(self.context.len());
+        write_entry_fields(self, &mut w);
         out.extend_from_slice(&hdr);
         out.extend_from_slice(&self.data);
         out.extend_from_slice(&self.context);
@@ -1562,5 +1570,61 @@ mod tests {
             ),
             Err(DecodeError::Unknown { value: 9, .. })
         ));
+    }
+
+    #[test]
+    fn stack_writer_fills_exact_fixed_header_lengths() {
+        let entry = Entry {
+            entry_type: EntryType::EntryConfChangeV2,
+            term: 7,
+            index: 42,
+            data: b"payload".to_vec(),
+            context: b"ctx".to_vec(),
+        };
+        let mut entry_hdr = [0u8; ENTRY_FIXED_BYTES];
+        let mut ew = StackWriter::new(&mut entry_hdr);
+        write_entry_fields(&entry, &mut ew);
+        assert_eq!(ew.remaining(), 0);
+        let entry_rec = entry.encode_to_vec();
+        assert_eq!(
+            &entry_rec[HEADER_BYTES..HEADER_BYTES + ENTRY_FIXED_BYTES],
+            &entry_hdr
+        );
+
+        let message = Message {
+            msg_type: MessageType::MsgAppend,
+            to: 2,
+            from: 1,
+            term: 7,
+            log_term: 6,
+            index: 41,
+            commit: 40,
+            commit_term: 6,
+            request_snapshot: 0,
+            reject_hint: 0,
+            priority: -3,
+            entries: vec![entry],
+            context: b"mctx".to_vec(),
+            classic: Some(39),
+            held: false,
+            incarnation: 0,
+            end: 0,
+            ..Message::default()
+        };
+        let mut msg_body_hdr = [0u8; MESSAGE_FIXED_BYTES];
+        let mut bw = StackWriter::new(&mut msg_body_hdr);
+        write_message_fields(&message, &mut bw);
+        assert_eq!(bw.remaining(), 0);
+
+        let mut msg_hdr = [0u8; MESSAGE_HEADER_BYTES];
+        let mut hw = StackWriter::new(&mut msg_hdr);
+        hw.put_byte(VERSION);
+        hw.put_byte(Message::KIND);
+        write_message_fields(&message, &mut hw);
+        assert_eq!(hw.remaining(), 0);
+
+        let msg_rec = message.encode_to_vec();
+        assert_eq!(&msg_rec[..MESSAGE_HEADER_BYTES], &msg_hdr);
+        assert_eq!(Message::decode(&msg_rec), Ok(message));
     }
 }

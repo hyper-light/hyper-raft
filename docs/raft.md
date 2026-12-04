@@ -212,8 +212,8 @@ of the received bytes instead of copying them.
 |---|---|
 | 1 | format version, 1 |
 | 1 | the value's kind: message 1, entry 2, hard state 3, configuration 4, snapshot 5, change 6, joint change 7 |
-| … | the value's body |
-| 4 | CRC-32C (Castagnoli, RFC 3720 §B.4) of everything before it |
+| … | the value's body (fixed headers packed through a stack `StackWriter` before `Vec::extend_from_slice`) |
+| 4 | CRC-32C (Castagnoli, RFC 3720 §B.4, computed via `crc-fast`) of everything before it |
 
 The checksum is mantle `CLAUDE.md` §6's rule (every on-disk record and network payload carries a
 checksum verified on read); a mismatch is a typed corruption, never a value. Inside a record, nested
@@ -518,7 +518,7 @@ table for focal-raft; it lives here since the core moved (R-1), with every decis
 | A voter refuses a candidate of lower priority unless the candidate has more entries | Unless the candidate's log is more current, by its last term and then its length: a voter that refuses for priority could be elected instead. raft-rs's rule is kept for the differential alone, behind the test-only `raft-rs-precedence` feature (`Config::raft_rs_precedence`), which no consumer enables: with a member counting by the change its log holds (§3.4) it leaves a group that could elect without a leader with every member up, where raft-rs, counting by the applied configuration, elects (hyper-check's swarm, group seed 9,657, 2026-10-05: the voter of the longest log, of an older term and the highest priority, refused both candidates, one of which counted by a joint configuration that needed its vote, and terms climbed for the whole liveness bound). The swarm's campaigns run no rule a consumer cannot set. Until 2026-10-05 the rule was public, `Config::precedence` and `Precedence::{Log, Length}`; both are gone, and the log's precedence is the only rule | `src/tests.rs`: `a_voter_of_higher_priority_grants_a_log_more_current_however_short`; `tests/group.rs`: `priority_yields_to_a_log_that_is_more_current`; `tests/strategies.rs`: `swarm_group_seed_9657_elects_by_the_logs_precedence` |
 | Priority judges the vote a transfer asks for; a member without a term, or one that left, may refuse for priority | Priority never judges a transfer, and is in force only for a member with a term that may campaign | `tests/group.rs`: `priority_orders_an_election_and_never_judges_a_transfer`, `a_member_that_has_no_term_refuses_no_one_for_priority`, `a_member_that_left_refuses_no_one_for_priority` |
 | A proposal is dropped with `ProposalDropped` alone, its cause left to the caller to infer from the core's state | `ProposalDropped` names its cause (`Dropped`): `Empty` (no entry, or a fast proposal of no data) and `Malformed` (a change that does not decode) are the caller's bugs, never to retry (`Dropped::is_callers_bug`); `NoLeader` (a follower that knows no leader, or a candidate), `Transferring` (a leader handing over), `NotMember` (a leader the configuration it leads names no member, §3.4) and `Uncommitted` (a leader at its bound of what it holds uncommitted) are ordinary refusals, retried once a leader is known or redirected to it. No message changes; the differential compares whether a proposal was taken, which both cores say alike (focal's request, 2026-10-05: its node stopped on an untyped refusal and inferred the cause from the core's state after the fact) | `a_dropped_proposal_says_why`, `a_leader_holds_uncommitted_what_it_may_and_one_proposal_at_least`, `a_change_that_cannot_be_read_is_not_proposed` |
-| One that is no voter may campaign, and unwinds when it wins | Refused, `NotPromotable`, from `RawNode::campaign` and from a leader's `MsgTimeoutNow`; its timer arms no campaign (§3.4 has who may) | `only_a_voter_campaigns` |
+| One that is no voter may campaign, and unwinds when it wins | Refused, `NotPromotable`, from `RawNode::campaign` and from a leader's `MsgTimeoutNow`; its timer arms no campaign (§3.4 has who may); witnesses refuse `propose`, `propose_batch` and `propose_fast` with `NotPromotable` (§3.8) | `only_a_voter_campaigns`, `witness_follower_refuses_propose_batch_and_fast_proposals` |
 | Election timeouts from the thread's generator | From a seed the owner gives (`Config::seed`): a run is its seed | `election_timeouts_are_drawn_from_the_seed` |
 | Queues without a bound of their own | `Limits`, derived from what the owner states (`Limits::derive`, §3.2); a member takes of a message what it may hold, and answers with the last entry taken | `what_waits_to_be_taken_has_a_bound`, `what_is_not_durable_has_a_bound`, `reads_that_wait_have_a_bound`, `every_bound_is_derived_from_what_the_owner_states` |
 | A leader proposes any change, and a configuration names any number of members | A leader proposes no change past the members a configuration of its group may name (`Limits::members`): the entry keeps its place and states nothing; a member given a configuration past them stops; the differential's groups stay within them | `a_leader_proposes_no_change_past_the_members_a_configuration_names`; `src/progress.rs`: `a_configuration_past_the_members_a_member_was_opened_for_stops_it` |
@@ -1092,12 +1092,23 @@ and `wire.rs` byte- and source-compatible:
 - **Non-electable `Witness` voters (`Config::witness`, `Configuration::{set_witness, is_witness,
   witnesses}`, `RawNode::{set_witness, is_witness}`, `Raft::{set_witness, is_witness}`):**
   witnesses persist full Raft WAL entries (preserving Log Matching, Leader Completeness and
-  existing `MsgAppend`/`MsgSnapshot` wire formats) and participate in quorum voting, but are never
-  promotable (`Raft::promotable` returns `false`), reject direct `campaign()` with
-  `Error::NotPromotable`, and are skipped by leadership transfer (`hand_over`, `hand_leadership_on`,
-  `MsgTransferLeader`). Witness marks are preserved across `simple`, `enter_joint`, `leave_joint`
-  and `Raft::restore` for IDs that remain voters. The durable shell (`docs/durable.md` §15.1) skips
-  `StateMachine::apply` on witnesses.
+  existing `MsgAppend`/`MsgSnapshot` wire formats) and participate in quorum voting (including
+  holding incoming `MsgFastPropose` votes), but are never promotable (`Raft::promotable` returns
+  `false`), reject direct `campaign()`, `MsgTimeoutNow` and client proposals (`propose`,
+  `propose_batch`, `propose_fast`, `MsgPropose`) with `Error::NotPromotable`, and are skipped by
+  leadership transfer (`hand_over`, `hand_leadership_on`, `MsgTransferLeader`). Witness marks are
+  preserved across `simple`, `enter_joint`, `leave_joint` and `Raft::restore` for IDs that remain
+  voters. The durable shell (`docs/durable.md` §15.1) skips `StateMachine::apply` on witnesses.
+- **Batch proposals and steady-state buffer reuse (`RawNode::{propose_batch, recycle_messages}`):**
+  `propose_batch` submits a batch of `(context, data)` items as one `MsgPropose` (rejecting empty
+  batches with `Dropped::Empty` and enforcing `max_uncommitted_size` and
+  `Limits::unstable_entries` atomically). `Outgoing::recycle` / `recycle_messages` salvages
+  non-empty entry payload/context buffers into `SpareBufs` bounded by `Limits::spare_entry_bounds`
+  `(max_bufs, max_bytes, max_single)` and `SpareBufs::take` enforces a 2× slack ceiling
+  (`[min_cap, 2 * min_cap]`) so large slabs never poison small entries' `proto::message_bytes`; a
+  single spare `Vec<Message>` is kept in `HeldCommit` across held answers, fast-track
+  `Proposals`/`Votes`/`Decided` keep container capacity across commits via `Votes::take_most`, and
+  `Raft::trim` reclaims all spare pools.
 - **No-even-cliff configuration guard (`Config::forbid_even_quorum_shrink`,
   `Configuration::is_even_quorum_shrink`):** opt-in (default `false`); rejects direct shrinks from
   `before_voters` to an even `after_voters >= 2` (such as `3 -> 2` or `5 -> 4`) with

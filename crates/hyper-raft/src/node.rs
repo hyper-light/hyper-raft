@@ -572,13 +572,10 @@ impl<S: Storage> RawNode<S> {
     /// or a spare for a later one, and any non-empty entry buffers inside
     /// are salvaged for reuse, so steady-state replication avoids allocating.
     pub fn recycle_messages(&mut self, mut emptied: Vec<Message>) {
+        let bounds = self.raft.config.limits.spare_entry_bounds();
         let limits = &self.raft.config.limits;
         let (most, keep) = (limits.pending_messages, limits.readies_in_flight);
-        let max_bufs = limits
-            .entries_per_message
-            .saturating_mul(limits.members)
-            .min(limits.pending_messages.saturating_mul(2));
-        self.raft.msgs.salvage_entry_bufs(&mut emptied, max_bufs);
+        self.raft.msgs.salvage_entry_bufs(&mut emptied, bounds);
         if self.raft.config.fates.is_some()
             && self.raft.held_commit.spare.capacity() == 0
             && emptied.capacity() > 0
@@ -587,7 +584,7 @@ impl<S: Storage> RawNode<S> {
             self.raft.held_commit.spare = emptied;
             return;
         }
-        self.raft.msgs.recycle(emptied, most, keep, max_bufs);
+        self.raft.msgs.recycle_emptied(emptied, most, keep);
     }
     /// The owner holds what it was given to apply and takes no more until
     /// [`RawNode::resume_apply`] (core step R-6, an apply pause as etcd's
@@ -769,6 +766,9 @@ impl<S: Storage> RawNode<S> {
     /// Proposes an entry stating `data`, which the leader appends.
     pub fn propose(&mut self, context: Vec<u8>, data: Vec<u8>) -> Result<()> {
         self.operate(|raft| {
+            if raft.is_witness(raft.id()) {
+                return Err(Error::NotPromotable);
+            }
             let mut message = proto::message(0, MessageType::MsgPropose);
             message.from = raft.id();
             message
@@ -792,6 +792,9 @@ impl<S: Storage> RawNode<S> {
     /// none.
     pub fn propose_batch(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
         self.operate(|raft| {
+            if raft.is_witness(raft.id()) {
+                return Err(Error::NotPromotable);
+            }
             if entries.is_empty() {
                 return Err(Error::ProposalDropped(crate::Dropped::Empty));
             }

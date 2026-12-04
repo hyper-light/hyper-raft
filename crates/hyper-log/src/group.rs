@@ -80,21 +80,20 @@ impl SpareEntries {
         if min_cap == 0 {
             return Vec::new();
         }
+        let max_cap = min_cap.saturating_mul(2);
         let best = self
             .bufs
             .iter()
             .enumerate()
-            .filter(|(_, buf)| buf.capacity() >= min_cap)
+            .filter(|(_, buf)| {
+                let cap = buf.capacity();
+                cap >= min_cap && cap <= max_cap
+            })
             .min_by_key(|(_, buf)| buf.capacity())
             .map(|(idx, _)| idx);
         if let Some(idx) = best {
             let buf = self.bufs.swap_remove(idx);
             self.bytes = self.bytes.saturating_sub(buf.capacity());
-            return buf;
-        }
-        if let Some(mut buf) = self.bufs.pop() {
-            self.bytes = self.bytes.saturating_sub(buf.capacity());
-            let _ = buf.try_reserve_exact(min_cap);
             return buf;
         }
         let mut buf = Vec::new();
@@ -479,10 +478,10 @@ impl<F: BlockFile + 'static> GroupLog<F> {
         (max_bytes, self.p.frame_room)
     }
 
-    /// Takes a cleared entry byte buffer of at least `min_cap` bytes of capacity from the
-    /// handle's spare pool when warm, falling back to resizing a spare or allocating one of exact
-    /// size. Steady-state callers write into the returned buffer and submit it; cache eviction
-    /// and start advancement return buffers to the pool.
+    /// Takes a cleared entry byte buffer from the handle's spare pool when a warm spare fits
+    /// `[min_cap, 2 * min_cap]`, otherwise allocating a buffer of exact capacity `min_cap`.
+    /// Steady-state callers write into the returned buffer and submit it; cache eviction and
+    /// start advancement return buffers to the pool.
     pub fn take_entry_buf(&mut self, min_cap: usize) -> Vec<u8> {
         self.spare_entries.take(min_cap)
     }
@@ -967,6 +966,23 @@ mod tests {
         assert_eq!(spares.bufs.len(), 2);
         spares.give(vec![0u8; 250], 300, bounds.1);
         assert_eq!(spares.bufs.len(), 2);
+
+        // 2x slack guard: a large pooled buffer (> 2 * min_cap) must NOT be handed to a small
+        // entry, keeping Mirror::cache memory proportional to encoded lengths.
+        spares.clear();
+        let mut big = Vec::with_capacity(256);
+        big.push(1);
+        spares.give(big, 512, 256);
+        assert_eq!(spares.bufs.len(), 1);
+        assert_eq!(spares.bytes, 256);
+        let small = spares.take(16);
+        assert!(
+            small.capacity() <= 32,
+            "16-byte entry must not receive 256-byte pooled slab (cap={})",
+            small.capacity()
+        );
+        assert_eq!(spares.bufs.len(), 1);
+        assert_eq!(spares.bytes, 256);
 
         spares.clear();
         assert_eq!(spares.bufs.len(), 0);

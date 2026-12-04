@@ -438,17 +438,27 @@ impl<F: BlockFile + 'static> GroupStore<F> {
         };
         let skip = usize::try_from(low.saturating_sub(first)).unwrap_or(usize::MAX);
         let mut total = 0u64;
-        let mut last = None;
-        for (index, (term, bytes)) in (low..high).zip((skip..).map_while(|i| fetched.get(i))) {
+        let mut count = 0usize;
+        for (_, (_, bytes)) in (low..high).zip((skip..).map_while(|i| fetched.get(i))) {
             total =
                 total.saturating_add(page.count(u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
-            if last.is_some() && total > max_bytes {
+            if count > 0 && total > max_bytes {
                 break;
             }
+            count = count.saturating_add(1);
+        }
+        if count == 0 {
+            return Err(StorageError::Unavailable);
+        }
+        into.try_reserve_exact(count)
+            .map_err(|_| StorageError::Other("no memory for the entries asked"))?;
+        let mut last = None;
+        for (index, (term, bytes)) in (low..high)
+            .zip((skip..).map_while(|i| fetched.get(i)))
+            .take(count)
+        {
             let entry = decode_entry(index, term, bytes)
                 .ok_or(StorageError::Other("an entry does not decode"))?;
-            into.try_reserve(1)
-                .map_err(|_| StorageError::Other("no memory for the entries asked"))?;
             let mut copy = Entry::default();
             entry.copy_into(&mut copy);
             into.push(copy);
@@ -899,6 +909,10 @@ impl<F: BlockFile + 'static> LogStore for GroupStore<F> {
 
     fn kept_bytes(&self) -> u64 {
         self.group.kept_bytes()
+    }
+
+    fn shrink_spares(&mut self) {
+        self.group.shrink_spares();
     }
 
     /// A page of what a member the leader catches up lacks that the handle no longer holds is read

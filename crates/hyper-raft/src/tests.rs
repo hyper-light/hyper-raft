@@ -6396,4 +6396,89 @@ fn recycled_messages_reuse_entry_buffers_and_held_answer_vec() {
     let held2 = follower.messages_now();
     assert!(!held2.is_empty());
     assert_eq!(held2.capacity(), cap1);
+
+    // Recycling a 1 MiB entry buffer must NOT hand that slab to a subsequent 8-byte entry.
+    let mut big = leader_with(config(1));
+    for member in [2, 3] {
+        let mut ack = answer(MessageType::MsgAppendResponse, member, 1, 1);
+        ack.index = 1;
+        big.step(ack).unwrap();
+    }
+    let _ = drain(&mut big);
+    big.propose(Vec::new(), vec![0x77; 1 << 20]).unwrap();
+    let big_msgs = drain(&mut big);
+    assert!(
+        big_msgs
+            .iter()
+            .any(|m| m.entries.first().is_some_and(|e| e.data.len() == (1 << 20))),
+        "expected 1 MiB append before recycling"
+    );
+    big.recycle_messages(big_msgs);
+
+    let last = big.raft.log().last_index().unwrap();
+    for member in [2, 3] {
+        let mut ack = answer(MessageType::MsgAppendResponse, member, 1, 1);
+        ack.index = last;
+        big.step(ack).unwrap();
+    }
+    let _ = drain(&mut big);
+
+    big.propose(Vec::new(), b"eightbyt".to_vec()).unwrap();
+    let small_msgs = drain(&mut big);
+    let small_entry = small_msgs
+        .iter()
+        .find_map(|m| m.entries.first())
+        .expect("append to follower carries 8-byte entry");
+    assert!(
+        small_entry.data.capacity() <= 16,
+        "8-byte entry must not inherit 1 MiB pooled buffer (cap={})",
+        small_entry.data.capacity()
+    );
+}
+
+#[test]
+fn witness_follower_refuses_propose_batch_and_fast_proposals() {
+    let mut cfg = config(3);
+    cfg.witness = true;
+    cfg.fast = true;
+    let mut witness = RawNode::new(&cfg, Memory::with_voters(&[1, 2, 3])).unwrap();
+
+    // Teach the witness a known leader so follower paths see leader_id != 0.
+    let hb = Message {
+        msg_type: MessageType::MsgHeartbeat,
+        from: 1,
+        to: 3,
+        term: 2,
+        ..Message::default()
+    };
+    witness.step(hb).unwrap();
+    let _ = drain(&mut witness);
+    assert_eq!(witness.raft.leader_id(), 1);
+
+    assert_eq!(
+        witness.propose(vec![], b"x".to_vec()),
+        Err(Error::NotPromotable)
+    );
+    assert_eq!(
+        witness.propose_batch(vec![(vec![], b"a".to_vec()), (vec![], b"b".to_vec())]),
+        Err(Error::NotPromotable)
+    );
+    assert_eq!(
+        witness.propose_fast(vec![], b"fast".to_vec()),
+        Err(Error::NotPromotable)
+    );
+    // Direct MsgPropose handed to Raft::step on a witness follower is also refused.
+    assert_eq!(
+        witness.step(Message {
+            msg_type: MessageType::MsgPropose,
+            from: 3,
+            entries: vec![Entry {
+                data: b"direct".to_vec(),
+                ..Entry::default()
+            }],
+            ..Message::default()
+        }),
+        Err(Error::NotPromotable)
+    );
+    assert!(witness.raft.messages().is_empty());
 }

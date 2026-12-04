@@ -4194,6 +4194,152 @@ fn a_batch_proposed_as_one_message_is_written_once_and_refused_whole() {
 }
 
 #[test]
+fn propose_and_propose_batch_reserve_entry_slots_and_capacities_on_tight_budget() {
+    // 10,000 empty payloads still cost `10_000 * size_of::<Entry>()` (~720 KiB) in memory; a
+    // tight 64 KiB budget must refuse the batch BEFORE mutating the core.
+    let mut r = sole(2, Bytes::new(1 << 16), |_| {});
+    let last = r.core().raft.log().last_index().unwrap();
+    let charged = r.charged();
+    assert!(matches!(
+        r.propose_batch(vec![(Vec::new(), Vec::new()); 10_000]),
+        Err(ReplicaError::Budget(_))
+    ));
+    assert_eq!(r.core().raft.log().last_index().unwrap(), last);
+    assert!(r.charged() <= charged);
+    assert_eq!(r.budget_mut().used(), r.charged());
+
+    // An empty slice with a large preallocated capacity (`Vec::with_capacity`) must reserve by
+    // `.len().max(.capacity())`, so single-entry `propose` also enforces the true resident size.
+    let charged = r.charged();
+    assert!(matches!(
+        r.propose(Vec::new(), Vec::with_capacity(1 << 16)),
+        Err(ReplicaError::Budget(_))
+    ));
+    assert_eq!(r.core().raft.log().last_index().unwrap(), last);
+    assert_eq!(r.charged(), charged);
+}
+
+#[test]
+fn replica_reserve_invokes_store_shrink_spares_under_budget_pressure() {
+    use std::cell::Cell;
+    use std::task::Waker;
+
+    #[derive(Clone)]
+    struct ShrinkCountingStore {
+        inner: SimStore,
+        shrinks: Cell<usize>,
+    }
+
+    impl LogStore for ShrinkCountingStore {
+        type Hold = <SimStore as LogStore>::Hold;
+        fn held(&self) -> Option<&Self::Hold> {
+            self.inner.held()
+        }
+        fn release(&mut self, met: &Self::Hold) {
+            self.inner.release(met);
+        }
+        fn depth(&self) -> usize {
+            self.inner.depth()
+        }
+        fn view(&self) -> Result<StoreView, Fault> {
+            self.inner.view()
+        }
+        fn bounds(&self) -> Result<(Point, u64), StorageError> {
+            self.inner.bounds()
+        }
+        fn term(&self, index: u64) -> Result<u64, StorageError> {
+            self.inner.term(index)
+        }
+        fn entries(
+            &self,
+            low: u64,
+            high: u64,
+            max_bytes: u64,
+            into: &mut Vec<Entry>,
+        ) -> Result<(), StorageError> {
+            self.inner.entries(low, high, max_bytes, into)
+        }
+        fn visit(
+            &self,
+            low: u64,
+            high: u64,
+            page: u64,
+            visit: &mut dyn FnMut(EntryRef<'_>) -> bool,
+        ) -> Result<(), StorageError> {
+            self.inner.visit(low, high, page, visit)
+        }
+        fn proposals(&self, into: &mut Vec<Entry>) -> Result<(), StorageError> {
+            self.inner.proposals(into)
+        }
+        fn released(&self) -> Result<u64, StorageError> {
+            self.inner.released()
+        }
+        fn room(&self) -> bool {
+            self.inner.room()
+        }
+        fn submit(&mut self, write: &Write<'_>, waker: &Waker) -> Result<(), Fault> {
+            self.inner.submit(write, waker)
+        }
+        fn poll(&mut self) -> Option<Result<(), Fault>> {
+            self.inner.poll()
+        }
+        fn write_now(&mut self, write: &Write<'_>) -> Result<(), Fault> {
+            self.inner.write_now(write)
+        }
+        fn keep_after(&mut self, index: u64) {
+            self.inner.keep_after(index);
+        }
+        fn kept_bytes(&self) -> u64 {
+            self.inner.kept_bytes()
+        }
+        fn entries_or_catch_up(
+            &self,
+            low: u64,
+            high: u64,
+            max_bytes: u64,
+            into: &mut Vec<Entry>,
+        ) -> Result<(), StorageError> {
+            self.inner.entries_or_catch_up(low, high, max_bytes, into)
+        }
+        fn catch_up(&mut self, waker: &Waker, lows: &[u64], read: &mut Vec<u64>) -> bool {
+            self.inner.catch_up(waker, lows, read)
+        }
+        fn shrink_spares(&mut self) {
+            self.shrinks.set(self.shrinks.get() + 1);
+        }
+    }
+
+    let s = settings(1, 7);
+    let mut r = Replica::open(
+        &s,
+        ShrinkCountingStore {
+            inner: SimStore::new(2),
+            shrinks: Cell::new(0),
+        },
+        Kv::new(voters(&[1]), false),
+        Bytes::new(32 << 10),
+    )
+    .unwrap();
+    r.campaign().unwrap();
+    let mut out = Output::default();
+    for _ in 0..100 {
+        out.clear();
+        r.drive(now(), waker(), &mut out).unwrap();
+        while r.log_mut().inner.make_durable() {}
+        if r.is_leader() {
+            break;
+        }
+    }
+    assert!(r.is_leader());
+    assert!(matches!(
+        r.propose(Vec::new(), vec![0u8; (32 << 10) + 1]),
+        Err(ReplicaError::Budget(_))
+    ));
+    assert_eq!(r.log().shrinks.get(), 1);
+    assert_eq!(r.budget_mut().used(), r.charged());
+}
+
+#[test]
 fn replica_recycle_messages_settles_budget_and_trims_under_pressure() {
     let mut r = sole(1, Bytes::new(1 << 18), |_| {});
     r.propose(Vec::new(), vec![0x5a; 4096]).unwrap();
@@ -4208,4 +4354,57 @@ fn replica_recycle_messages_settles_budget_and_trims_under_pressure() {
         .unwrap();
     assert_eq!(r.budget_mut().used(), r.charged());
     assert!(used_before_trim > 0);
+}
+
+#[test]
+fn witness_replica_follower_refuses_propose_batch_and_fast() {
+    let make = |id: u64, is_witness: bool| -> Sim {
+        let mut s = settings(id, id);
+        s.core.fast = true;
+        s.core.witness = is_witness;
+        let mut r = Replica::open(
+            &s,
+            SimStore::new(4),
+            Kv::new(voters(&[1, 2, 3]), false),
+            Unbounded,
+        )
+        .unwrap();
+        if !is_witness {
+            r.set_peer_witness(3, true).unwrap();
+        }
+        r
+    };
+    let mut rs = [make(1, false), make(2, false), make(3, true)];
+    rs[0].campaign().unwrap();
+    for _ in 0..100 {
+        let mut moved = false;
+        for i in 0..3 {
+            let out = pump(&mut rs[i]);
+            for m in out.messages {
+                moved = true;
+                let to = usize::try_from(m.to).unwrap() - 1;
+                let _ = rs[to].step(m);
+            }
+        }
+        if !moved && rs[0].is_leader() && rs[2].leader() == 1 {
+            break;
+        }
+    }
+    assert!(rs[0].is_leader());
+    assert_eq!(rs[2].leader(), 1);
+    assert!(rs[2].is_witness());
+
+    assert_eq!(
+        rs[2].propose(Vec::new(), b"x".to_vec()),
+        Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable))
+    );
+    assert_eq!(
+        rs[2].propose_batch(vec![(Vec::new(), b"a".to_vec())]),
+        Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable))
+    );
+    assert_eq!(
+        rs[2].propose_fast(Vec::new(), b"y".to_vec()),
+        Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable))
+    );
+    assert!(pump(&mut rs[2]).messages.is_empty());
 }

@@ -130,6 +130,9 @@ impl<S: Storage> Raft<S> {
     /// A leader proposes as it always did: it is where the fast track
     /// leads.
     pub fn propose_fast(&mut self, context: Vec<u8>, data: Vec<u8>) -> Result<u64> {
+        if self.is_witness(self.id) {
+            return Err(Error::NotPromotable);
+        }
         if !self.config.fast {
             return Err(Error::Settings("the group has no fast track"));
         }

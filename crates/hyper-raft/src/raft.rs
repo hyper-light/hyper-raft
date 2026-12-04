@@ -141,6 +141,24 @@ impl Limits {
             members: stated.members,
         })
     }
+
+    /// Bounds `(max_bufs, max_bytes, max_single)` for [`crate::log::SpareBufs`], derived from
+    /// the transport message payload (`proposal_bytes`), quorum vote budget (`vote_bytes`),
+    /// pipeline depth (`readies_in_flight`), and queue memory (`pending_messages`).
+    pub(crate) fn spare_entry_bounds(&self) -> (usize, usize, usize) {
+        let max_bufs = self
+            .entries_per_message
+            .saturating_mul(self.members)
+            .min(self.pending_messages.saturating_mul(2));
+        let mem = self
+            .pending_messages
+            .saturating_mul(proto::MESSAGE_ALLOWANCE);
+        let max_bytes = self
+            .vote_bytes
+            .saturating_mul(self.readies_in_flight)
+            .min(mem);
+        (max_bufs, max_bytes, self.proposal_bytes)
+    }
 }
 
 /// When a leader asks its quorum for the reads that wait (Ongaro's thesis
@@ -1001,46 +1019,42 @@ impl Outgoing {
         let spare = self.spares.pop().unwrap_or_default();
         std::mem::replace(&mut self.msgs, spare)
     }
-    /// Salvages non-empty entry byte buffers from `emptied` into `spare_bufs` (up to `max_bufs`),
-    /// leaving `emptied` cleared with its outer vector capacity intact.
-    pub(crate) fn salvage_entry_bufs(&mut self, emptied: &mut Vec<Message>, max_bufs: usize) {
-        if emptied.is_empty() || max_bufs == 0 {
+    /// Salvages non-empty entry byte buffers from `emptied` into `spare_bufs` within
+    /// `bounds = (max_bufs, max_bytes, max_single)`, leaving `emptied` cleared with its outer
+    /// vector capacity intact.
+    pub(crate) fn salvage_entry_bufs(
+        &mut self,
+        emptied: &mut Vec<Message>,
+        (max_bufs, max_bytes, max_single): (usize, usize, usize),
+    ) {
+        if emptied.is_empty() || max_bufs == 0 || max_bytes == 0 || max_single == 0 {
             emptied.clear();
             return;
         }
         for mut message in emptied.drain(..) {
             for mut entry in message.entries.drain(..) {
                 if !entry.data.is_empty() {
-                    self.spare_bufs
-                        .give(std::mem::take(&mut entry.data), max_bufs);
+                    self.spare_bufs.give(
+                        std::mem::take(&mut entry.data),
+                        max_bufs,
+                        max_bytes,
+                        max_single,
+                    );
                 }
                 if !entry.context.is_empty() {
-                    self.spare_bufs
-                        .give(std::mem::take(&mut entry.context), max_bufs);
+                    self.spare_bufs.give(
+                        std::mem::take(&mut entry.context),
+                        max_bufs,
+                        max_bytes,
+                        max_single,
+                    );
                 }
             }
         }
     }
-    /// An owner gives back a queue it has emptied, so the room a burst grew
-    /// stays with the member rather than being grown again from
-    /// [`Outgoing::SMALLEST`]: it is the queue now if nothing waits and it
-    /// has more room than the queue, else a spare for a later
-    /// [`Outgoing::take`]. Spares are kept up to `keep`, one for each
-    /// `Ready` whose write may be out ([`Limits::readies_in_flight`]): an
-    /// owner that takes `Ready`s ahead of their writes gives back each
-    /// write's queue only once it is durable, and with fewer spares than
-    /// writes out a `take` would start a queue from nothing and grow it
-    /// again. Past `keep`, a queue with more room replaces the spare with
-    /// the least. A queue of more than `most` slots, the most that may
-    /// wait ([`Limits::pending_messages`]), or of none, is dropped.
-    pub(crate) fn recycle(
-        &mut self,
-        mut emptied: Vec<Message>,
-        most: usize,
-        keep: usize,
-        max_bufs: usize,
-    ) {
-        self.salvage_entry_bufs(&mut emptied, max_bufs);
+    /// Recycles an already-emptied queue vector (`emptied` must be empty, with entry buffers
+    /// already salvaged if desired) into `self.msgs` or `self.spares`.
+    pub(crate) fn recycle_emptied(&mut self, mut emptied: Vec<Message>, most: usize, keep: usize) {
         if emptied.capacity() > most {
             return;
         }
@@ -1067,6 +1081,19 @@ impl Outgoing {
             self.spares.remove(0);
             self.spares.insert(at.saturating_sub(1), emptied);
         }
+    }
+    /// An owner gives back a queue it has emptied, salvaging its entry buffers within `bounds`
+    /// and retaining the outer queue vector within `most` / `keep`.
+    #[cfg(test)]
+    pub(crate) fn recycle(
+        &mut self,
+        mut emptied: Vec<Message>,
+        most: usize,
+        keep: usize,
+        bounds: (usize, usize, usize),
+    ) {
+        self.salvage_entry_bufs(&mut emptied, bounds);
+        self.recycle_emptied(emptied, most, keep);
     }
     /// Gives back the room the queues hold past what waits ([`Raft::trim`]): the spares owners
     /// gave back, spare entry buffers, and the queue's own slots past its messages. The room a
@@ -3868,6 +3895,9 @@ impl<S: Storage> Raft<S> {
         }
     }
     fn propose(&mut self, message: &mut Message) -> Result<()> {
+        if self.is_witness(self.id) {
+            return Err(Error::NotPromotable);
+        }
         if message.entries.is_empty() {
             return Err(Error::ProposalDropped(Dropped::Empty));
         }
@@ -4391,6 +4421,9 @@ impl<S: Storage> Raft<S> {
     fn step_follower(&mut self, kind: MessageType, mut message: Message) -> Result<()> {
         match kind {
             MessageType::MsgPropose => {
+                if self.is_witness(self.id) {
+                    return Err(Error::NotPromotable);
+                }
                 if self.leader_id == 0 {
                     return Err(Error::ProposalDropped(Dropped::NoLeader));
                 }
@@ -5794,7 +5827,7 @@ mod outgoing {
             }
             filled(&mut out, 1);
             for emptied in away {
-                out.recycle(emptied, 1 << 16, keep, 128);
+                out.recycle(emptied, 1 << 16, keep, (128, 1 << 16, 4096));
             }
             assert_eq!(out.spares.len(), keep);
             let mut started_roomy = 0;
@@ -5817,17 +5850,22 @@ mod outgoing {
         let mut out = Outgoing::default();
         filled(&mut out, 1);
         for room in [8usize, 4, 16, 32] {
-            out.recycle(Vec::with_capacity(room), 1 << 16, 2, 128);
+            out.recycle(Vec::with_capacity(room), 1 << 16, 2, (128, 1 << 16, 4096));
         }
         let rooms: Vec<usize> = out.spares.iter().map(Vec::capacity).collect();
         assert_eq!(rooms, [16, 32]);
-        out.recycle(Vec::with_capacity(1 << 17), 1 << 16, 2, 128);
+        out.recycle(
+            Vec::with_capacity(1 << 17),
+            1 << 16,
+            2,
+            (128, 1 << 16, 4096),
+        );
         let rooms: Vec<usize> = out.spares.iter().map(Vec::capacity).collect();
         assert_eq!(rooms, [16, 32]);
         // An empty queue takes the most room given back; what it had becomes a spare.
         drop(out.take());
         assert_eq!(out.msgs.capacity(), 32);
-        out.recycle(Vec::with_capacity(64), 1 << 16, 2, 128);
+        out.recycle(Vec::with_capacity(64), 1 << 16, 2, (128, 1 << 16, 4096));
         assert_eq!(out.msgs.capacity(), 64);
         let rooms: Vec<usize> = out.spares.iter().map(Vec::capacity).collect();
         assert_eq!(rooms, [16, 32]);
@@ -5847,13 +5885,25 @@ mod outgoing {
             entries: vec![entry],
             ..Message::default()
         };
-        out.recycle(vec![msg], 1 << 16, 1, 8);
+        out.recycle(vec![msg], 1 << 16, 1, (8, 1 << 16, 128));
         assert!(out.spare_bufs.resident_bytes() >= 80);
         out.check().unwrap();
         let taken = out.spare_bufs_mut().take(64).unwrap();
         assert!(taken.is_empty());
         assert!(taken.capacity() >= 64);
         out.check().unwrap();
+        // Oversized single buffer (> max_single) is rejected instead of poisoning the pool.
+        let huge = Message {
+            entries: vec![crate::proto::Entry {
+                term: 1,
+                index: 2,
+                data: vec![9u8; 512],
+                ..crate::proto::Entry::default()
+            }],
+            ..Message::default()
+        };
+        out.recycle(vec![huge], 1 << 16, 1, (8, 1 << 16, 128));
+        assert!(out.spare_bufs_mut().take(512).is_none());
         out.trim();
         assert_eq!(out.spare_bufs.resident_bytes(), 0);
         out.check().unwrap();

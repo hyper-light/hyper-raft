@@ -472,6 +472,36 @@ fn bytes(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 
+/// Checked resident-byte estimate for proposing `count` entries with summed context and data
+/// capacities (`len.max(capacity)`).
+fn reserved_entry_bytes(
+    count: usize,
+    context_bytes: usize,
+    data_bytes: usize,
+) -> Result<u64, ReplicaError> {
+    let total = count
+        .checked_mul(std::mem::size_of::<Entry>())
+        .and_then(|n| n.checked_add(context_bytes))
+        .and_then(|n| n.checked_add(data_bytes))
+        .ok_or(ReplicaError::Budget(u64::MAX))?;
+    u64::try_from(total).map_err(|_| ReplicaError::Budget(u64::MAX))
+}
+
+/// Checked resident-byte estimate across a batch of `(context, data)` proposals.
+fn reserved_batch_bytes(entries: &[(Vec<u8>, Vec<u8>)]) -> Result<u64, ReplicaError> {
+    let mut total = entries
+        .len()
+        .checked_mul(std::mem::size_of::<Entry>())
+        .ok_or(ReplicaError::Budget(u64::MAX))?;
+    for (context, data) in entries {
+        total = total
+            .checked_add(context.len().max(context.capacity()))
+            .and_then(|n| n.checked_add(data.len().max(data.capacity())))
+            .ok_or(ReplicaError::Budget(u64::MAX))?;
+    }
+    u64::try_from(total).map_err(|_| ReplicaError::Budget(u64::MAX))
+}
+
 /// Whether `message` brings the core something it keeps: entries, a snapshot, or a context (a
 /// read's, which the core holds until it is confirmed). `MsgHeartbeatResponse` contexts only echo
 /// heartbeat or lease tokens back to the leader and are never retained.
@@ -953,6 +983,7 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         if B::BOUNDED {
             if !self.budget.reserve(len) {
                 self.node.raft.trim();
+                self.node.store_mut().log.shrink_spares();
                 self.settle();
                 if !self.budget.reserve(len) {
                     return Err(ReplicaError::Budget(len));
@@ -1340,12 +1371,20 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         })
     }
 
-    /// Proposes an entry of `data`, with `context` attached; only a leader takes it. The bytes
-    /// are moved into the log, not copied.
+    /// Proposes an entry of `data`, with `context` attached; only a leader takes it (witnesses
+    /// refuse with `NotPromotable`). The bytes are moved into the log, not copied.
     pub fn propose(&mut self, context: Vec<u8>, data: Vec<u8>) -> Result<(), ReplicaError> {
         self.guarded(|r| {
+            if r.witness {
+                return Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable));
+            }
             r.takes()?;
-            r.reserve(bytes(data.len().saturating_add(context.len())))?;
+            let needed = reserved_entry_bytes(
+                1,
+                context.len().max(context.capacity()),
+                data.len().max(data.capacity()),
+            )?;
+            r.reserve(needed)?;
             let proposed = r.node.propose(context, data);
             let outcome = r.heard(proposed);
             r.settle();
@@ -1356,22 +1395,21 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// Proposes an entry for each `(context, data)`, in their order, as one message
     /// (`RawNode::propose_batch`): the leader appends them all at consecutive indexes and flushes
     /// them in one write, or appends none, and sends each follower appends held to the core's page
-    /// and entries per message, one where the follower's window holds them all. Their bytes are
-    /// reserved together, moved into the log, not copied.
+    /// and entries per message, one where the follower's window holds them all. Witnesses refuse
+    /// with `NotPromotable`. Their bytes are reserved together, moved into the log, not copied.
     pub fn propose_batch(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), ReplicaError> {
         self.guarded(|r| {
+            if r.witness {
+                return Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable));
+            }
             r.takes()?;
             if entries.is_empty() {
                 return Err(ReplicaError::Refused(hyper_raft::Error::ProposalDropped(
                     hyper_raft::Dropped::Empty,
                 )));
             }
-            let total = entries.iter().fold(0usize, |total, (context, data)| {
-                total
-                    .saturating_add(context.len())
-                    .saturating_add(data.len())
-            });
-            r.reserve(bytes(total))?;
+            let needed = reserved_batch_bytes(&entries)?;
+            r.reserve(needed)?;
             let proposed = r.node.propose_batch(entries);
             let outcome = r.heard(proposed);
             r.settle();
@@ -1389,11 +1427,20 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         }
     }
 
-    /// Proposes by the fast track (`hyper_raft::fast`); the index proposed for.
+    /// Proposes by the fast track (`hyper_raft::fast`); the index proposed for. Witnesses refuse
+    /// with `NotPromotable`.
     pub fn propose_fast(&mut self, context: Vec<u8>, data: Vec<u8>) -> Result<u64, ReplicaError> {
         self.guarded(|r| {
+            if r.witness {
+                return Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable));
+            }
             r.takes()?;
-            r.reserve(bytes(data.len().saturating_add(context.len())))?;
+            let needed = reserved_entry_bytes(
+                1,
+                context.len().max(context.capacity()),
+                data.len().max(data.capacity()),
+            )?;
+            r.reserve(needed)?;
             let proposed = r.node.propose_fast(context, data);
             let outcome = r.heard(proposed);
             r.settle();

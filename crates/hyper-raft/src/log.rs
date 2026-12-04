@@ -57,22 +57,38 @@ impl SpareBufs {
     const GROW: usize = 4;
 
     pub(crate) fn take(&mut self, min_cap: usize) -> Option<Vec<u8>> {
+        if min_cap == 0 {
+            return None;
+        }
+        let max_cap = min_cap.saturating_mul(2);
         let best = self
             .bufs
             .iter()
             .enumerate()
-            .filter(|(_, buf)| buf.capacity() >= min_cap)
+            .filter(|(_, buf)| {
+                let cap = buf.capacity();
+                cap >= min_cap && cap <= max_cap
+            })
             .min_by_key(|(_, buf)| buf.capacity())
-            .map(|(idx, _)| idx)
-            .or_else(|| (!self.bufs.is_empty()).then(|| self.bufs.len().saturating_sub(1)))?;
+            .map(|(idx, _)| idx)?;
         let buf = self.bufs.swap_remove(best);
         self.bytes = self.bytes.saturating_sub(buf.capacity());
         Some(buf)
     }
 
-    pub(crate) fn give(&mut self, mut buf: Vec<u8>, max_bufs: usize) {
+    pub(crate) fn give(
+        &mut self,
+        mut buf: Vec<u8>,
+        max_bufs: usize,
+        max_bytes: usize,
+        max_single: usize,
+    ) {
         let cap = buf.capacity();
-        if cap == 0 || self.bufs.len() >= max_bufs {
+        if cap == 0
+            || cap > max_single
+            || self.bufs.len() >= max_bufs
+            || self.bytes.saturating_add(cap) > max_bytes
+        {
             return;
         }
         if self.bufs.len() == self.bufs.capacity() {
@@ -117,13 +133,16 @@ fn copy_bytes(src: &[u8], spares: Option<&mut SpareBufs>) -> Result<Vec<u8>> {
     if src.is_empty() {
         return Ok(Vec::new());
     }
-    let mut buf = spares
-        .and_then(|pool| pool.take(src.len()))
-        .unwrap_or_default();
-    if buf.capacity() < src.len() {
-        buf.try_reserve_exact(src.len())
-            .map_err(|_| Error::Memory)?;
-    }
+    let mut buf = match spares.and_then(|pool| pool.take(src.len())) {
+        Some(buf) => buf,
+        None => {
+            let mut fresh = Vec::new();
+            fresh
+                .try_reserve_exact(src.len())
+                .map_err(|_| Error::Memory)?;
+            fresh
+        }
+    };
     buf.extend_from_slice(src);
     Ok(buf)
 }
@@ -1174,6 +1193,7 @@ impl<S: Storage> Log<S> {
             payload = held;
             if kept < entries.len() {
                 entries.truncate(kept);
+                entries.shrink_to_fit();
                 return Ok(Page {
                     entries,
                     payload,
@@ -1995,5 +2015,50 @@ pub(crate) mod tests {
         log.unstable.check().unwrap();
         log.unstable.payload = 1;
         assert!(log.unstable.check().is_err());
+    }
+
+    #[test]
+    fn spare_bufs_bounds_and_two_x_slack_cap() {
+        let mut pool = SpareBufs::default();
+        // Oversized single buffer (> max_single) or beyond max_bytes is dropped.
+        pool.give(vec![0u8; 2 << 20], 16, 4 << 20, 1 << 20);
+        assert_eq!(pool.resident_bytes(), 0);
+        pool.give(vec![0u8; 1 << 20], 16, (1 << 20) + 512, 1 << 20);
+        assert!(pool.resident_bytes() >= (1 << 20));
+        pool.give(vec![0u8; 1024], 16, (1 << 20) + 512, 1 << 20);
+        assert!(pool.bufs.len() == 1, "total bytes cap rejected 1024 B");
+
+        // A 1 MiB pooled buffer must NEVER be handed to an 8-byte entry (2x slack guard).
+        assert!(pool.take(8).is_none());
+        assert_eq!(pool.bufs.len(), 1);
+        let small = Entry {
+            term: 1,
+            index: 1,
+            data: vec![7u8; 8],
+            ..Entry::default()
+        };
+        let copied = copy_entry_into(&small, Some(&mut pool)).unwrap();
+        assert_eq!(copied.data, vec![7u8; 8]);
+        assert!(
+            copied.data.capacity() <= 16,
+            "8-byte entry must not inherit 1 MiB slab (cap={})",
+            copied.data.capacity()
+        );
+        assert_eq!(pool.bufs.len(), 1);
+        pool.check().unwrap();
+
+        // When no pooled buffer fits [min_cap, 2 * min_cap], take returns None rather than
+        // popping an arbitrary too-small/too-large buffer.
+        pool.give(vec![0u8; 32], 16, 4 << 20, 1 << 20);
+        assert!(pool.take(128).is_none());
+        assert_eq!(pool.bufs.len(), 2);
+
+        // Within [min_cap, 2 * min_cap], the tightest fit is reused cleanly.
+        let hit = pool.take(16).unwrap();
+        assert_eq!(hit.capacity(), 32);
+        let exact = pool.take(1 << 20).unwrap();
+        assert_eq!(exact.capacity(), 1 << 20);
+        assert!(pool.bufs.is_empty());
+        pool.check().unwrap();
     }
 }

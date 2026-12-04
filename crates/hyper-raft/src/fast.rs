@@ -539,84 +539,31 @@ impl Votes {
     pub fn last_index(&self) -> u64 {
         self.slots.last().map_or(0, |slot| slot.index)
     }
-    /// `member` holds `entry` at its index. A vote there is no room for is
-    /// an error, and whether it may be dropped is the caller's to say: a
-    /// leader may, for it then decides by fewer votes and commits by the
-    /// classic track; one that asks to lead may not.
-    pub fn vote(&mut self, member: NodeId, entry: &Entry) -> Result<()> {
-        let position = match self.find(entry.index) {
-            Ok(position) => position,
-            Err(position) => {
-                if self.slots.len() >= self.max_slots {
-                    return Err(Error::Capacity("indexes voted at"));
-                }
-                self.slots
-                    .try_reserve(1)
-                    .map_err(|_| Error::Capacity("indexes voted at"))?;
-                let slot = self.take_slot(entry.index);
-                self.slots.insert(position, slot);
-                position
-            }
-        };
-        let spare_voters = self
-            .slots
-            .get(position)
-            .is_some_and(|slot| {
-                !slot.voted(member) && !slot.choices.iter().any(|c| same(&c.entry, entry))
-            })
-            .then(|| self.take_voters());
-        let (max_bytes, held, members) = (self.max_bytes, self.bytes, self.members);
-        let Some(slot) = self.slots.get_mut(position) else {
-            if let Some(v) = spare_voters {
-                self.recycle_voters(v);
-            }
-            return Err(Error::Invariant("a vote lost its index"));
-        };
-        if slot.voted(member) {
-            return Ok(());
+    fn prepare_choice(&mut self, member: NodeId, entry: &Entry) -> Result<(Choice, usize)> {
+        let size = bytes(entry);
+        if self.bytes.saturating_add(size) > self.max_bytes {
+            return Err(Error::Capacity("entries voted for"));
         }
-        let known = slot
-            .choices
-            .iter()
-            .position(|choice| same(&choice.entry, entry));
-        let choice = match known {
-            Some(known) => {
-                if let Some(v) = spare_voters {
-                    self.recycle_voters(v);
-                }
-                self.slots
-                    .get_mut(position)
-                    .and_then(|s| s.choices.get_mut(known))
-            }
-            None => {
-                let size = bytes(entry);
-                if held.saturating_add(size) > max_bytes || slot.choices.len() >= members {
-                    if let Some(v) = spare_voters {
-                        self.recycle_voters(v);
-                    }
-                    return Err(Error::Capacity("entries voted for"));
-                }
-                if slot.choices.try_reserve(1).is_err() {
-                    if let Some(v) = spare_voters {
-                        self.recycle_voters(v);
-                    }
-                    return Err(Error::Capacity("entries voted for"));
-                }
-                let Ok(entry) = copy_entry(entry) else {
-                    if let Some(v) = spare_voters {
-                        self.recycle_voters(v);
-                    }
-                    return Err(Error::Capacity("entries voted for"));
-                };
-                self.bytes = held.saturating_add(size);
-                slot.choices.push(Choice {
-                    entry,
-                    voters: spare_voters.unwrap_or_default(),
-                });
-                slot.choices.last_mut()
-            }
+        let mut voters = self.take_voters();
+        if voters.try_reserve(1).is_err() {
+            self.recycle_voters(voters);
+            return Err(Error::Capacity("voters of an entry"));
+        }
+        let Ok(copied) = copy_entry(entry) else {
+            self.recycle_voters(voters);
+            return Err(Error::Capacity("entries voted for"));
         };
-        let Some(choice) = choice else {
+        voters.push(member);
+        Ok((
+            Choice {
+                entry: copied,
+                voters,
+            },
+            size,
+        ))
+    }
+    fn record_known_vote(slot: &mut Slot, member: NodeId, known: usize) -> Result<()> {
+        let Some(choice) = slot.choices.get_mut(known) else {
             return Err(Error::Invariant("a vote lost its entry"));
         };
         if let Err(at) = choice.voters.binary_search(&member) {
@@ -627,6 +574,80 @@ impl Votes {
             choice.voters.insert(at, member);
         }
         Ok(())
+    }
+    fn add_slot(&mut self, position: usize, member: NodeId, entry: &Entry) -> Result<()> {
+        if self.slots.len() >= self.max_slots {
+            return Err(Error::Capacity("indexes voted at"));
+        }
+        if self.members == 0 {
+            return Err(Error::Capacity("entries voted for"));
+        }
+        self.slots
+            .try_reserve(1)
+            .map_err(|_| Error::Capacity("indexes voted at"))?;
+        let mut slot = self.take_slot(entry.index);
+        if slot.choices.try_reserve(1).is_err() {
+            self.recycle_slot(slot);
+            return Err(Error::Capacity("entries voted for"));
+        }
+        let (choice, size) = match self.prepare_choice(member, entry) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                self.recycle_slot(slot);
+                return Err(err);
+            }
+        };
+        slot.choices.push(choice);
+        self.bytes = self.bytes.saturating_add(size);
+        self.slots.insert(position, slot);
+        Ok(())
+    }
+    fn add_vote(&mut self, position: usize, member: NodeId, entry: &Entry) -> Result<()> {
+        let (voted, known, choices_len) = match self.slots.get(position) {
+            Some(slot) => (
+                slot.voted(member),
+                slot.choices
+                    .iter()
+                    .position(|choice| same(&choice.entry, entry)),
+                slot.choices.len(),
+            ),
+            None => return Err(Error::Invariant("a vote lost its index")),
+        };
+        if voted {
+            return Ok(());
+        }
+        if let Some(known) = known {
+            let Some(slot) = self.slots.get_mut(position) else {
+                return Err(Error::Invariant("a vote lost its index"));
+            };
+            return Self::record_known_vote(slot, member, known);
+        }
+        if choices_len >= self.members {
+            return Err(Error::Capacity("entries voted for"));
+        }
+        let Some(slot) = self.slots.get_mut(position) else {
+            return Err(Error::Invariant("a vote lost its index"));
+        };
+        slot.choices
+            .try_reserve(1)
+            .map_err(|_| Error::Capacity("entries voted for"))?;
+        let (choice, size) = self.prepare_choice(member, entry)?;
+        let Some(slot) = self.slots.get_mut(position) else {
+            return Err(Error::Invariant("a vote lost its index"));
+        };
+        slot.choices.push(choice);
+        self.bytes = self.bytes.saturating_add(size);
+        Ok(())
+    }
+    /// `member` holds `entry` at its index. A vote there is no room for is
+    /// an error, and whether it may be dropped is the caller's to say: a
+    /// leader may, for it then decides by fewer votes and commits by the
+    /// classic track; one that asks to lead may not.
+    pub fn vote(&mut self, member: NodeId, entry: &Entry) -> Result<()> {
+        match self.find(entry.index) {
+            Ok(position) => self.add_vote(position, member, entry),
+            Err(position) => self.add_slot(position, member, entry),
+        }
     }
     /// Who voted at `index`, for whatever entry, in order.
     pub fn voters(&self, index: u64, into: &mut Vec<NodeId>) -> Result<()> {
@@ -1042,6 +1063,46 @@ mod tests {
         assert!(votes.resident_bytes() > 0);
         votes.trim();
         assert_eq!(votes.resident_bytes(), 0);
+    }
+    #[test]
+    fn rejected_vote_rolls_back_atomically_with_no_phantom_slot_or_choice() {
+        let mut votes = Votes::new(4, bytes_of(8), 2);
+        // Oversized entry at an unseen index must leave Votes completely empty and bytes == 0.
+        assert_eq!(
+            votes.vote(1, &entry(1, &[9; 16])),
+            Err(Error::Capacity("entries voted for"))
+        );
+        assert!(votes.is_empty());
+        assert_eq!(votes.last_index(), 0);
+        assert_eq!(votes.bytes, 0);
+        votes.check().unwrap();
+
+        // Populate index 1 with member 1 (room left < bytes_of(8)), then reject member 2.
+        let one = entry(1, &[1; 6]);
+        votes.vote(1, &one).unwrap();
+        let bytes_before = votes.bytes;
+        assert_eq!(
+            votes.vote(2, &entry(1, &[2; 6])),
+            Err(Error::Capacity("entries voted for"))
+        );
+        assert_eq!(votes.bytes, bytes_before);
+        let mut recorded = Vec::new();
+        votes.voters(1, &mut recorded).unwrap();
+        assert_eq!(recorded, vec![1]);
+        votes.check().unwrap();
+
+        // Distinct choices exceeding `members` at an existing index also roll back cleanly.
+        let mut capped = Votes::new(4, bytes_of(64), 1);
+        capped.vote(1, &entry(2, b"a")).unwrap();
+        let capped_before = capped.bytes;
+        assert_eq!(
+            capped.vote(2, &entry(2, b"b")),
+            Err(Error::Capacity("entries voted for"))
+        );
+        assert_eq!(capped.bytes, capped_before);
+        capped.voters(2, &mut recorded).unwrap();
+        assert_eq!(recorded, vec![1]);
+        capped.check().unwrap();
     }
     #[test]
     fn who_holds_what_was_taken_is_known_until_it_is_committed() {

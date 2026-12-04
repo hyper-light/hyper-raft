@@ -803,7 +803,7 @@ Every hold has a bound derived from a quantity the system already has:
 |---|---|---|
 | Writes out per group | the log's depth: `PIPELINE_FRAMES` (3) | A group's write is useful in each of the log's three pipeline frames (confirming, writing, gathering); a fourth cannot be written before the third flush from now and adds only waiting (Little's law, hyper-log `lib.rs`, mantle research/11 §4). hyper-log's `GROUP_SUBMISSIONS` becomes `PIPELINE_FRAMES` plus one for a compaction. A store that completes synchronously (slates') has depth one. |
 | Unstable entries in the core | `Limits` (uncommitted bytes at a leader; at a follower the leader's inflight window to it, since nothing past it is sent before acknowledgement) | derived from what the owner states (`Limits::derive`, `docs/raft.md` §3.2): its transport's largest message, its group's members, the bytes a queue may hold |
-| Persisted messages waiting on writes | the core's pending-message bound for each `Ready`, times the depth | core `Limits` × depth |
+| Persisted messages waiting on writes | the core's pending-message bound for each `Ready`, times the depth; recycled message vectors and entry buffers (`SpareBufs`, `SpareEntries`) | core `Limits` × depth (bounded `max_bufs`, `max_bytes`, `max_single`, and 2× `take` slack guard, cleared by `Raft::trim` + `LogStore::shrink_spares` when `Replica::reserve` needs room) |
 | Committed entries behind the fence | one `Ready`'s committed page (`max_committed_size_per_ready`), and no more while it waits | R-6's apply pause |
 | Committed entries applied in one drive | one page (`max_committed_size_per_ready`), or one entry larger than it | §7's quantum: the rest waits for the next drive, the core's apply paused |
 | Committed entries waiting past a drive's page | the rest of the one range that crossed it, a page at most, and no more while they wait | R-6's apply pause: once they wait, no notice or `Ready` gives a range |
@@ -1204,10 +1204,12 @@ pub trait LogStore: hyper_raft::Storage {
     /// The index after which the replica will read entries back, which a store that keeps
     /// entries in memory keeps whatever its own budget (§8); no default.
     fn keep_after(&mut self, index: u64);
-    /// What the store keeps past its budget for that, which the replica's budget counts.
+    /// The bytes the store keeps in memory past its own budget for that, which the replica's budget counts.
     fn kept_bytes(&self) -> u64;
     /// Visits durable `[start, end]` entry batches cleanly sized within `limit` (`max_size`).
     fn visit_batches<'a>(&mut self, ...) -> Result<..., ...>;
+    /// Drops any pooled spare entry buffers so memory pressure can reclaim them alongside `Raft::trim`.
+    fn shrink_spares(&mut self) {}
 }
 
 /// What the shell asks of a state machine.
@@ -1250,10 +1252,12 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     pub fn set_timing(&mut self, timing: Timing) -> Result<(), ReplicaError>;
     /// When to drive though nothing arrives; none for a group with nothing in flight.
     pub fn deadline(&self) -> Option<u64>;
-    pub fn propose(&mut self, entry: &[u8]) -> Result<(), ReplicaError>;
+    pub fn propose(&mut self, context: Vec<u8>, data: Vec<u8>) -> Result<(), ReplicaError>;
+    pub fn propose_batch(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), ReplicaError>;
+    pub fn recycle_messages(&mut self, messages: Vec<Message>);
     /// The index proposed for. One another entry takes comes back in `Output::displaced`: no
     /// member applies it, and its proposer proposes it again or says it was not taken.
-    pub fn propose_fast(&mut self, entry: &[u8]) -> Result<u64, ReplicaError>;
+    pub fn propose_fast(&mut self, context: Vec<u8>, data: Vec<u8>) -> Result<u64, ReplicaError>;
     pub fn read(&mut self, context: &[u8]) -> Result<(), ReplicaError>;
     pub fn change(&mut self, change: &ConfChangeV2) -> Result<(), ReplicaError>;
     pub fn transfer(&mut self, to: NodeId) -> Result<(), ReplicaError>;
@@ -1732,7 +1736,19 @@ Tests (`crates/hyper-durable/tests`):
   witness never silently loses membership state), allowing `Replica::compact` to advance a
   witness's WAL start and drain `compactable_bytes()` / `sizes` while upholding I8 (`repair_at_open`
   runs uniformly for witnesses and data voters so reopen always restores the exact durable
-  `ConfState`).
+  `ConfState`). Witness replicas also refuse client `propose`, `propose_batch` and `propose_fast`
+  calls cleanly with `ReplicaError::Refused(hyper_raft::Error::NotPromotable)` before touching the
+  memory budget.
+- **Zero-allocation batching and closed-loop buffer reuse (`Replica::{propose_batch,
+  recycle_messages}`, `GroupLog::{take_entry_buf, shrink_spares}`, `LogStore::shrink_spares`,
+  `encode_entry_into`):** `propose` and `propose_batch` reserve checked byte budgets including
+  `entries.len() * size_of::<Entry>()` and `context.len().max(context.capacity())` +
+  `data.len().max(data.capacity())`, returning `ReplicaError::Budget(u64::MAX)` on overflow;
+  `Replica::write_ready` borrows `&[Entry]` directly from `RawNode::ready_in_place`; `GroupStore`
+  reuses cleared entry buffers pooled by `Mirror` eviction (`SpareEntries`, bounded by `group_cache`
+  / `frame_room` with a 2× `take_entry_buf` slack guard and exact-fit `decode_page`); and
+  `Replica::reserve` invokes `LogStore::shrink_spares()` alongside `Raft::trim()` whenever the
+  memory budget is tight.
 - **Partition-safe eviction and quorum-cliff guard (`src/quorum_guard.rs`):** pure sans-io,
   zero-allocation `EvictionLimiter` (`EvictionBudget::from_span`,
   `EvictionDecision::{Allow, FrozenSystemic, FrozenBudget}`, scaled GCRA rate limiting and

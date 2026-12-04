@@ -20,6 +20,7 @@ use crate::{
     catchup::{CatchUp, Staging, Stagings},
     error::{Dropped, Error, Result, StorageError},
     fast::{self, Decided, Proposals, Votes},
+    lease::{self, LeaseReadConfig, LeaseState},
     log::Log,
     progress::{Progress, ProgressState, Tracker},
     proto::{
@@ -335,6 +336,34 @@ pub struct Config {
     pub seed: u64,
     /// The bounds of what grows.
     pub limits: Limits,
+    /// How an owner's normal entry states its group's member bound, if it does: as the core
+    /// takes entries into its log, at open as after, it raises `limits.members` to the most one
+    /// of them states ([`Raft::grow_members`]), before the configurations they change take
+    /// effect. A configuration follows the bound that admits it in the log, so a member that
+    /// takes both at once, or reopens with both taken and neither applied, is raised first
+    /// (Amphora's QB.1, lane constants-21). `None`: no entry states one.
+    pub stated_members: Option<StatedMembers>,
+    /// Opt-in sans-io bounded-clock leader lease configuration (`LeaseRead`). `None` by default,
+    /// preserving zero clock assumptions and bit-for-bit `raft-rs` parity.
+    pub lease_read: Option<LeaseReadConfig>,
+}
+/// Reads the member bound an owner's normal entry states, if it states one
+/// ([`Config::stated_members`]).
+#[derive(Clone, Copy)]
+pub struct StatedMembers(
+    /// The reader: an entry's data, and the bound it states.
+    pub fn(&[u8]) -> Option<usize>,
+);
+impl PartialEq for StatedMembers {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
+}
+impl Eq for StatedMembers {}
+impl std::fmt::Debug for StatedMembers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StatedMembers")
+    }
 }
 impl Config {
     /// The member `id` with `raft-rs` 0.7's defaults (its `Config::default`:
@@ -371,6 +400,8 @@ impl Config {
             forbid_even_quorum_shrink: false,
             seed: id,
             limits,
+            stated_members: None,
+            lease_read: None,
         }
     }
     /// Whether the settings describe a member that can run: an identity, an
@@ -440,6 +471,9 @@ impl Config {
                 return Err(Error::Settings("fates stated for a fast group"));
             }
             fates.validate(self.limits.members)?;
+        }
+        if let Some(lease) = self.lease_read {
+            lease::validate_config(lease, self.check_quorum, self.elections)?;
         }
         Ok(())
     }
@@ -806,6 +840,8 @@ pub struct Raft<S> {
     /// What a member keeps that elects by suspicion ([`Elections::Suspicion`]);
     /// none on ticks, where it would be eight bytes and a branch.
     pub(crate) watch: Option<Box<Watch>>,
+    /// Opt-in leader lease tracker ([`Config::lease_read`]); `None` when disabled.
+    pub(crate) lease: Option<Box<LeaseState>>,
     /// The settings, behind a pointer: read where they are used and never written after the
     /// member opens, a quarter kilobyte inline in every member a host holds (focal's session,
     /// whose inline size its debug stacks on Windows bound).
@@ -991,6 +1027,7 @@ impl Outgoing {
 struct Outbox<'a, S> {
     log: &'a Log<S>,
     msgs: &'a mut Outgoing,
+    lease: Option<&'a mut LeaseState>,
     id: NodeId,
     term: u64,
     priority: i64,
@@ -1093,6 +1130,13 @@ impl<S: Storage> Outbox<'_, S> {
             Some(payload),
         )
     }
+    fn record_append(&mut self, to: NodeId, entries: &[Entry]) {
+        if let (Some(first), Some(last), Some(lease)) =
+            (entries.first(), entries.last(), self.lease.as_deref_mut())
+        {
+            lease.record_append(to, first.index, last.index);
+        }
+    }
     fn snapshot(
         &mut self,
         message: &mut Message,
@@ -1171,6 +1215,7 @@ impl<S: Storage> Outbox<'_, S> {
                         // Charged by the rule the page was cut by, counted
                         // as it was chosen.
                         progress.sent(last.index, page.bytes)?;
+                        self.record_append(to, &page.entries);
                     }
                     message.entries = page.entries;
                     payload = Some(page.payload);
@@ -1269,6 +1314,7 @@ impl<S: Storage> Outbox<'_, S> {
         if page.entries.is_empty() {
             return Ok(false);
         }
+        self.record_append(to, &page.entries);
         let message = Message {
             to,
             msg_type: MessageType::MsgAppend,
@@ -1448,6 +1494,9 @@ impl<S: Storage> Raft<S> {
                 // It knows no leader yet (`become_follower` below arms it).
                 Elections::Suspicion => Some(Box::default()),
             },
+            lease: config
+                .lease_read
+                .map(|lease| Box::new(LeaseState::new(lease.lease_duration_ns))),
             config: Box::new(config.clone()),
         };
         raft.conf_before = conf_before;
@@ -1507,6 +1556,22 @@ impl<S: Storage> Raft<S> {
     /// The configuration the core runs under.
     pub fn config(&self) -> &Config {
         &self.config
+    }
+    /// Raises the most members a configuration may name to `members`, never lowers it: the
+    /// bound an owner's group states in its log and raised there before a configuration that
+    /// passes it ([`Config::stated_members`]; Amphora's QB.1, lane constants-21), so a group's
+    /// members, each opened for the bound its log named then, take every configuration the group
+    /// commits. Each of the core's parts bounded by it (the tracker, the fast votes and the
+    /// pending reads) takes the new bound with it. Returns whether it rose.
+    pub fn grow_members(&mut self, members: usize) -> bool {
+        if members <= self.config.limits.members {
+            return false;
+        }
+        self.config.limits.members = members;
+        self.tracker.grow_members(members);
+        self.votes.grow_members(members);
+        self.read_only.grow_members(members);
+        true
     }
     /// This member's identity.
     pub fn id(&self) -> NodeId {
@@ -1874,6 +1939,22 @@ impl<S: Storage> Raft<S> {
             _ => false,
         }
     }
+    /// The bytes of entries one message carries from the next append on
+    /// ([`Config::max_size_per_msg`]), and what a whole append costs each
+    /// member's window with it: an owner whose transport's record bound
+    /// moves says so, so no append is built past it. Messages already built
+    /// keep their size. Refused, typed, nothing changed, past what may be
+    /// uncommitted ([`Config::validate`]'s rule).
+    pub fn set_max_size_per_msg(&mut self, bytes: u64) -> Result<()> {
+        if self.config.max_uncommitted_size < bytes {
+            return Err(Error::Settings(
+                "a message larger than all that may be uncommitted",
+            ));
+        }
+        self.config.max_size_per_msg = bytes;
+        self.tracker.set_page(bytes);
+        Ok(())
+    }
     /// A member that has no term has no log to defend, and every candidate
     /// is current against it: its priority judges nothing. Nor does that of
     /// a member that may not campaign — one its configuration names no
@@ -1912,6 +1993,9 @@ impl<S: Storage> Raft<S> {
     /// suspicion it is kept and changes nothing: those take no ticks, and the owner's detectors
     /// depose.
     pub fn set_quorum_patience(&mut self, ticks: usize) -> Result<()> {
+        if self.config.lease_read.is_some() && ticks > 0 {
+            return Err(Error::Settings("lease read needs zero quorum patience"));
+        }
         if self.config.election_tick.checked_add(ticks).is_none() {
             return Err(Error::Settings("a quorum patience past what a tick counts"));
         }
@@ -1977,6 +2061,11 @@ impl<S: Storage> Raft<S> {
                     .as_ref()
                     .map_or(0, |watch| watch.resident_bytes()),
             )
+            .saturating_add(
+                self.lease
+                    .as_ref()
+                    .map_or(0, |lease| lease.resident_bytes()),
+            )
     }
     /// Whether every counter that [`Raft::resident_bytes`] trusts says what
     /// a walk of what it counts says: the queue, what is not yet durable,
@@ -2035,6 +2124,7 @@ impl<S: Storage> Raft<S> {
             Outbox {
                 log: &self.log,
                 msgs: &mut self.msgs,
+                lease: self.lease.as_deref_mut(),
                 id: self.id,
                 term: self.term,
                 priority: self.priority_in_force,
@@ -2093,12 +2183,18 @@ impl<S: Storage> Raft<S> {
             None => false,
         };
         let round = self.read_only.asked();
-        let carried = if asks {
-            Some(ReadOnly::round_context(&last, round)?)
-        } else {
-            None
-        };
-        self.bcast_heartbeat_with(carried.as_deref())
+        if asks {
+            let carried = ReadOnly::round_context(&last, round)?;
+            if let Some(lease) = self.lease.as_deref_mut() {
+                lease.begin_readonly_heartbeat(&last, round);
+            }
+            return self.bcast_heartbeat_with(Some(&carried));
+        }
+        let token = self
+            .lease
+            .as_deref_mut()
+            .and_then(LeaseState::begin_lease_heartbeat);
+        self.bcast_heartbeat_with(token.as_ref().map(AsRef::as_ref))
     }
     /// Whether a read waits that no round sent asks for: the member has a
     /// round to send.
@@ -2268,6 +2364,7 @@ impl<S: Storage> Raft<S> {
         self.read_only.clear();
         self.deferred_reads.clear();
         self.pending_request_snapshot = 0;
+        self.revoke_lease();
         // Only a leader applies before its own write is durable.
         self.log.unpersisted_after = u64::MAX;
         let next = self.log.last_index()?.saturating_add(1);
@@ -2823,9 +2920,13 @@ impl<S: Storage> Raft<S> {
     /// A heartbeat to `member` alone: it learns who leads, and answers
     /// where its log ends.
     fn probe(&mut self, member: NodeId) -> Result<()> {
+        let token = self
+            .lease
+            .as_deref_mut()
+            .and_then(LeaseState::begin_lease_heartbeat);
         let (mut outbox, tracker) = self.outbox();
         if let Some(progress) = tracker.get_mut(member) {
-            outbox.heartbeat(member, progress, None)?;
+            outbox.heartbeat(member, progress, token.as_ref().map(AsRef::as_ref))?;
         }
         Ok(())
     }
@@ -3787,6 +3888,9 @@ impl<S: Storage> Raft<S> {
         if self.tracker.is_singleton() && self.tracker.configuration().votes(self.id) {
             return self.answer_read(from, committed, context);
         }
+        if self.can_serve_lease_read() {
+            return self.answer_read(from, committed, context);
+        }
         if self.read_only.len().saturating_add(self.read_states.len())
             >= self.config.limits.pending_reads
         {
@@ -3889,6 +3993,10 @@ impl<S: Storage> Raft<S> {
         if let Some(progress) = self.tracker.get_mut(message.from) {
             progress.lost(held, message.commit);
         }
+        if let Some(lease) = self.lease.as_deref_mut() {
+            lease.clear_peer_ranges(message.from);
+            self.recompute_lease();
+        }
         self.send_append(message.from)?;
         Ok(true)
     }
@@ -3908,19 +4016,23 @@ impl<S: Storage> Raft<S> {
         let paused = progress.is_paused();
         let installed =
             progress.state == ProgressState::Snapshot && message.index >= progress.pending_snapshot;
-        if !progress.maybe_update(message.index) && !installed {
+        let updated = progress.maybe_update(message.index) || installed;
+        self.ack_lease_append(message.term, message.from, message.index);
+        if !updated {
             return Ok(());
         }
-        match progress.state {
-            ProgressState::Probe => progress.become_replicate(),
-            ProgressState::Snapshot if installed => {
-                // The receiver confirmed installation, even if the transport
-                // never reports success. The next send follows the image.
-                progress.pending_request_snapshot = 0;
-                progress.become_probe();
+        if let Some(progress) = self.tracker.get_mut(message.from) {
+            match progress.state {
+                ProgressState::Probe => progress.become_replicate(),
+                ProgressState::Snapshot if installed => {
+                    // The receiver confirmed installation, even if the transport
+                    // never reports success. The next send follows the image.
+                    progress.pending_request_snapshot = 0;
+                    progress.become_probe();
+                }
+                ProgressState::Snapshot => {}
+                ProgressState::Replicate => progress.inflights.free_to(message.index),
             }
-            ProgressState::Snapshot => {}
-            ProgressState::Replicate => progress.inflights.free_to(message.index),
         }
         self.note_progress(message.from)?;
         if self.maybe_commit()? {
@@ -4038,6 +4150,7 @@ impl<S: Storage> Raft<S> {
         if progress.matched < last || progress.pending_request_snapshot != 0 {
             outbox.append(message.from, progress, true)?;
         }
+        self.ack_lease_heartbeat(message.term, message.from, &message.context);
         // A round's answer names the round and the last read it asked for.
         let Some((context, round)) = ReadOnly::of_round(&message.context) else {
             return Ok(());
@@ -4090,6 +4203,7 @@ impl<S: Storage> Raft<S> {
             watch.transfer = Arm::Unset { round: false };
         }
         self.lead_transferee = Some(target);
+        self.revoke_lease();
         let last = self.log.last_index()?;
         if self
             .tracker
@@ -4738,10 +4852,13 @@ impl<S: Storage> Raft<S> {
             renewed: Vec::new(),
             error: None,
         };
+        let mut bound = 0usize;
         if low <= last {
             // Read where the entries are, none copied: the walk stops only at an error.
             let start = self.tracker.configuration();
+            let stated = self.config.stated_members;
             self.log.any_entry(low, last.saturating_add(1), |entry| {
+                bound = bound.max(stated_member_bound(stated, entry));
                 fold.entry(start, entry).is_err_and(|error| {
                     fold.error = Some(error);
                     true
@@ -4751,6 +4868,7 @@ impl<S: Storage> Raft<S> {
         if let Some(error) = fold.error {
             return Err(error);
         }
+        self.grow_members(bound);
         if let Some(before) = fold.before {
             self.conf_before = before;
         }
@@ -4759,6 +4877,7 @@ impl<S: Storage> Raft<S> {
         let (configuration, renewed) = (fold.configuration, fold.renewed);
         if let Some(configuration) = configuration {
             self.tracker.apply(configuration, &renewed, last)?;
+            self.sync_lease_configuration(&renewed);
             changed = true;
         }
         self.sync_self_witness()?;
@@ -4824,6 +4943,7 @@ impl<S: Storage> Raft<S> {
         }) {
             self.lead_transferee = None;
         }
+        self.recompute_lease();
         Ok(())
     }
     /// Carries existing witness marks onto `configuration` for IDs that remain voters across
@@ -4842,6 +4962,7 @@ impl<S: Storage> Raft<S> {
     /// log is asked to campaign at once, so the group does not wait out an election timeout, and
     /// this member follows.
     fn hand_leadership_on(&mut self) -> Result<()> {
+        self.revoke_lease();
         {
             let last = self.log.last_index()?;
             let configuration = self.tracker.configuration();
@@ -5378,6 +5499,161 @@ impl<S: Storage> Raft<S> {
     /// Whether held answers wait to be taken.
     pub(crate) fn has_held_answers(&self) -> bool {
         !self.held_commit.out.is_empty()
+    }
+    /// Feeds the monotonic clock `now_ns` (nanoseconds) for opt-in `LeaseRead`.
+    /// No-op when `Config::lease_read` is `None`. If `now_ns` regresses below a previously
+    /// observed reading, all leader lease state is immediately revoked until the clock catches up.
+    pub fn set_lease_clock(&mut self, now_ns: u64) {
+        let Some(lease) = self.lease.as_deref_mut() else {
+            return;
+        };
+        if lease.advance_clock(now_ns) {
+            for (_, progress) in self.tracker.iter_mut() {
+                progress.clear_lease_anchor();
+            }
+            return;
+        }
+        if self.state == StateRole::Leader
+            && self.tracker.is_singleton()
+            && self.tracker.configuration().votes(self.id)
+            && self.lead_transferee.is_none()
+        {
+            lease.until_ns = now_ns.saturating_add(lease.duration_ns);
+        }
+    }
+    /// Updates the monotonic `LeaseRead` clock to `now_ns` and advances one tick ([`Raft::tick`]).
+    pub fn tick_at(&mut self, now_ns: u64) -> Result<bool> {
+        self.set_lease_clock(now_ns);
+        self.tick()
+    }
+    /// Updates the monotonic `LeaseRead` clock to `now_ns` and steps `message` ([`Raft::step`]).
+    pub fn step_at(&mut self, message: Message, now_ns: u64) -> Result<()> {
+        self.set_lease_clock(now_ns);
+        self.step(message)
+    }
+    /// Updates the monotonic `LeaseRead` clock to `now_ns` and asks at which index a read may be
+    /// served, answering immediately at 0-RTT when a valid lease is held or falling back to
+    /// `ReadIndex`.
+    pub fn read_index_at(&mut self, context: Vec<u8>, now_ns: u64) -> Result<()> {
+        self.set_lease_clock(now_ns);
+        let mut message = proto::message(0, MessageType::MsgReadIndex);
+        message
+            .entries
+            .try_reserve_exact(1)
+            .map_err(|_| Error::Capacity("a read"))?;
+        message.entries.push(Entry {
+            data: context,
+            ..Entry::default()
+        });
+        self.step(message)
+    }
+    /// Whether this leader holds a valid quorum lease at `now_ns`.
+    pub fn lease_valid_at(&self, now_ns: u64) -> bool {
+        if self.state != StateRole::Leader
+            || !self.commit_to_current_term()
+            || self.lead_transferee.is_some()
+        {
+            return false;
+        }
+        let Some(lease) = self.lease.as_ref() else {
+            return false;
+        };
+        if self.tracker.is_singleton() && self.tracker.configuration().votes(self.id) {
+            return !lease.is_clock_regressed_at(now_ns);
+        }
+        lease.is_valid_at(now_ns)
+    }
+    /// Expiration timestamp (`lease_until_ns`) of the active quorum lease, or `0` when disabled,
+    /// unestablished, or invalidated.
+    pub fn lease_until_ns(&self) -> u64 {
+        if self.state != StateRole::Leader || self.lead_transferee.is_some() {
+            return 0;
+        }
+        self.lease.as_ref().map_or(0, |lease| lease.until_ns)
+    }
+    fn can_serve_lease_read(&self) -> bool {
+        self.state == StateRole::Leader
+            && self.commit_to_current_term()
+            && self.lead_transferee.is_none()
+            && self.lease.as_ref().is_some_and(|lease| lease.is_valid())
+    }
+    fn revoke_lease(&mut self) {
+        if let Some(lease) = self.lease.as_deref_mut() {
+            lease.revoke();
+        }
+        for (_, progress) in self.tracker.iter_mut() {
+            progress.clear_lease_anchor();
+        }
+    }
+    fn recompute_lease(&mut self) {
+        let Some(lease) = self.lease.as_deref_mut() else {
+            return;
+        };
+        if self.state != StateRole::Leader || self.lead_transferee.is_some() {
+            lease.until_ns = 0;
+            return;
+        }
+        let Some(now_ns) = lease.active_clock_ns() else {
+            lease.until_ns = 0;
+            return;
+        };
+        let duration_ns = lease.duration_ns;
+        let id = self.id;
+        let until = self.tracker.quorum_lease_until(id, now_ns, duration_ns);
+        lease.until_ns = until;
+    }
+    fn sync_lease_configuration(&mut self, renewed: &[NodeId]) {
+        let Some(lease) = self.lease.as_deref_mut() else {
+            return;
+        };
+        let cfg = self.tracker.configuration();
+        lease.retain_peers(|id| cfg.contains(id));
+        for &member in renewed {
+            lease.clear_peer_ranges(member);
+        }
+    }
+    fn ack_lease_append(&mut self, term: u64, from: NodeId, index: u64) {
+        if term == 0 || term != self.term {
+            return;
+        }
+        let Some(send_ns) = self
+            .lease
+            .as_deref_mut()
+            .and_then(|lease| lease.ack_append(from, index))
+        else {
+            return;
+        };
+        if let Some(progress) = self.tracker.get_mut(from)
+            && progress.promote_lease_anchor(send_ns)
+        {
+            self.recompute_lease();
+        }
+    }
+    fn ack_lease_heartbeat(&mut self, term: u64, from: NodeId, context: &[u8]) {
+        if term == 0 || term != self.term {
+            return;
+        }
+        let Some(send_ns) = self
+            .lease
+            .as_deref_mut()
+            .and_then(|lease| lease.ack_heartbeat(from, context))
+        else {
+            return;
+        };
+        if let Some(progress) = self.tracker.get_mut(from)
+            && progress.promote_lease_anchor(send_ns)
+        {
+            self.recompute_lease();
+        }
+    }
+}
+
+fn stated_member_bound(stated: Option<StatedMembers>, entry: &Entry) -> usize {
+    match stated {
+        Some(StatedMembers(reader)) if entry.entry_type == EntryType::EntryNormal => {
+            reader(&entry.data).unwrap_or(0)
+        }
+        _ => 0,
     }
 }
 

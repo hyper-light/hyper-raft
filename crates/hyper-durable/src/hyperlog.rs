@@ -26,7 +26,9 @@ use hyper_log::{
 use hyper_raft::StorageError;
 use hyper_raft::proto::{Entry, EntryType, HardState};
 
-use crate::store::{Entries, EntryRef, Fault, Health, LogStore, Point, StoreView, Write};
+use crate::store::{
+    Entries, EntryRef, Fault, Health, LogStore, Point, StoreView, Write, visit_decoded_in_batches,
+};
 
 /// Bytes an entry's encoding adds to its data and context: its kind and its context's length,
 /// as mantle's store writes them (mantle `crates/range/src/store.rs`, `ENTRY_OVERHEAD`).
@@ -751,6 +753,36 @@ impl<F: BlockFile + 'static> LogStore for GroupStore<F> {
             if stopped {
                 return Ok(());
             }
+        }
+        Ok(())
+    }
+
+    fn visit_batches(
+        &self,
+        low: u64,
+        high: u64,
+        page: u64,
+        visit: &mut dyn FnMut(&[EntryRef<'_>]) -> bool,
+    ) -> Result<(), StorageError> {
+        let page = page.min(self.page);
+        let mut next = low;
+        while next < high {
+            let fetched = self.fetch(next, high, page)?;
+            if fetched.is_empty() {
+                self.keep(fetched);
+                return Err(StorageError::Unavailable);
+            }
+            let count = fetched.len();
+            let items = (next..).zip(fetched.iter()).map(|(index, (term, bytes))| {
+                decode_entry(index, term, bytes)
+                    .ok_or(StorageError::Other("an entry does not decode"))
+            });
+            let result = visit_decoded_in_batches(count, items, visit);
+            self.keep(fetched);
+            if result? {
+                return Ok(());
+            }
+            next = next.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
         }
         Ok(())
     }

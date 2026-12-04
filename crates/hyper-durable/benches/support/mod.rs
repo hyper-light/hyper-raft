@@ -244,6 +244,15 @@ impl LogStore for Depth {
     ) -> Result<(), StorageError> {
         self.0.visit(low, high, page, visit)
     }
+    fn visit_batches(
+        &self,
+        low: u64,
+        high: u64,
+        page: u64,
+        visit: &mut dyn FnMut(&[EntryRef<'_>]) -> bool,
+    ) -> Result<(), StorageError> {
+        self.0.visit_batches(low, high, page, visit)
+    }
     fn proposals(&self, into: &mut Vec<hyper_raft::proto::Entry>) -> Result<(), StorageError> {
         self.0.proposals(into)
     }

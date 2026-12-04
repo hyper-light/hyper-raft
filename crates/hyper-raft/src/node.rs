@@ -636,6 +636,25 @@ impl<S: Storage> RawNode<S> {
     pub fn is_witness(&self, member: NodeId) -> bool {
         self.raft.is_witness(member)
     }
+    /// The bytes of entries one message carries from the next append on
+    /// ([`Raft::set_max_size_per_msg`]).
+    pub fn set_max_size_per_msg(&mut self, bytes: u64) -> Result<()> {
+        self.raft.set_max_size_per_msg(bytes)
+    }
+    /// Feeds the monotonic clock reading `now_ns` (nanoseconds) for opt-in `LeaseRead`
+    /// ([`Raft::set_lease_clock`]).
+    pub fn set_lease_clock(&mut self, now_ns: u64) {
+        self.raft.set_lease_clock(now_ns);
+    }
+    /// Whether this leader holds a valid quorum lease at `now_ns` ([`Raft::lease_valid_at`]).
+    pub fn lease_valid_at(&self, now_ns: u64) -> bool {
+        self.raft.lease_valid_at(now_ns)
+    }
+    /// Expiration timestamp (`lease_until_ns`) of the current quorum lease, or `0` when disabled,
+    /// unestablished, or invalidated ([`Raft::lease_until_ns`]).
+    pub fn lease_until_ns(&self) -> u64 {
+        self.raft.lease_until_ns()
+    }
     /// Where catching up the learner `member` stands, for its owner to
     /// promote it once ready ([`Raft::catch_up`], `crate::CatchUp`).
     pub fn catch_up(&mut self, member: NodeId) -> Result<crate::CatchUp> {
@@ -645,6 +664,11 @@ impl<S: Storage> RawNode<S> {
     /// campaigned, checked its quorum or sent heartbeats.
     pub fn tick(&mut self) -> Result<bool> {
         self.operate(Raft::tick)
+    }
+    /// Updates the monotonic `LeaseRead` clock to `now_ns` and advances one tick
+    /// ([`Raft::tick_at`]).
+    pub fn tick_at(&mut self, now_ns: u64) -> Result<bool> {
+        self.operate(|raft| raft.tick_at(now_ns))
     }
     /// The owner's detectors suspect `member`'s node (elections by
     /// suspicion, `crate::raft::Elections::Suspicion`; refused on ticks).
@@ -801,10 +825,22 @@ impl<S: Storage> RawNode<S> {
     }
     /// A message from the network.
     pub fn step(&mut self, message: Message) -> Result<()> {
+        self.step_with(message, None)
+    }
+    /// Updates the monotonic `LeaseRead` clock to `now_ns` and steps `message`.
+    pub fn step_at(&mut self, message: Message, now_ns: u64) -> Result<()> {
+        self.step_with(message, Some(now_ns))
+    }
+    fn step_with(&mut self, message: Message, now_ns: Option<u64>) -> Result<()> {
         if message.msg_type == crate::fast::FAST_PROPOSE
             || message.msg_type == crate::fast::FAST_VOTE
         {
-            return self.operate(|raft| raft.step(message));
+            return self.operate(|raft| {
+                if let Some(now) = now_ns {
+                    raft.set_lease_clock(now);
+                }
+                raft.step(message)
+            });
         }
         let kind = message.msg_type;
         if is_local(kind) {
@@ -813,11 +849,23 @@ impl<S: Storage> RawNode<S> {
         if is_answer(kind) && self.raft.tracker().get(message.from).is_none() {
             return Err(Error::StepPeerNotFound);
         }
-        self.operate(|raft| raft.step(message))
+        self.operate(|raft| {
+            if let Some(now) = now_ns {
+                raft.set_lease_clock(now);
+            }
+            raft.step(message)
+        })
     }
     /// A leader sends its heartbeats now.
     pub fn ping(&mut self) -> Result<()> {
         self.operate(Raft::ping)
+    }
+    /// Updates the monotonic `LeaseRead` clock to `now_ns` and sends heartbeats.
+    pub fn ping_at(&mut self, now_ns: u64) -> Result<()> {
+        self.operate(|raft| {
+            raft.set_lease_clock(now_ns);
+            raft.ping()
+        })
     }
     /// A leader sends `member` what follows its progress, if it may be
     /// sent now: what its owner asks once storage has read the entries it
@@ -869,6 +917,15 @@ impl<S: Storage> RawNode<S> {
     /// its term holds the read until it has; a member with no leader to ask
     /// refuses it ([`Error::ReadDropped`]), so the owner answers it at once.
     pub fn read_index(&mut self, context: Vec<u8>) -> Result<()> {
+        self.read_index_with(context, None)
+    }
+    /// Updates the monotonic `LeaseRead` clock to `now_ns` and asks at which index a read may be
+    /// served, answering immediately at 0-RTT when a valid lease is held or falling back to
+    /// `ReadIndex`.
+    pub fn read_index_at(&mut self, context: Vec<u8>, now_ns: u64) -> Result<()> {
+        self.read_index_with(context, Some(now_ns))
+    }
+    fn read_index_with(&mut self, context: Vec<u8>, now_ns: Option<u64>) -> Result<()> {
         let mut message = proto::message(0, MessageType::MsgReadIndex);
         message
             .entries
@@ -880,7 +937,12 @@ impl<S: Storage> RawNode<S> {
         });
         // Every refusal reaches the owner: an `Ok` for a read that went
         // nowhere left its owner to wait out a deadline.
-        self.operate(|raft| raft.step(message))
+        self.operate(|raft| {
+            if let Some(now) = now_ns {
+                raft.set_lease_clock(now);
+            }
+            raft.step(message)
+        })
     }
 
     /// What there is to apply, and, when `release`, the messages to send:

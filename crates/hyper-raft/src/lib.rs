@@ -36,6 +36,7 @@ pub mod configuration;
 pub mod error;
 pub mod fast;
 pub mod flapping;
+mod lease;
 pub mod log;
 pub mod mutant;
 pub mod node;
@@ -53,12 +54,13 @@ pub use catchup::CatchUp;
 pub use configuration::{Change, Changed, Configuration, ConfigurationError};
 pub use error::{Dropped, Error, Result, StorageError};
 pub use flapping::{FlappingConfig, FlappingDetector, FlappingReport, Transition};
+pub use lease::LeaseReadConfig;
 pub use mutant::Mutant;
 pub use node::{Kept, LightReady, RawNode, Ready, SnapshotStatus, ToPersist};
 pub use quorum::{Quorum, Tally};
 pub use raft::{
     Ahead, CampaignState, CommitStats, Config, Elections, FastStats, Fates, HeartbeatAnswers,
-    Limits, Lost, Outgoing, Raft, ReadRounds, SoftState, StateRole, Stated,
+    Limits, Lost, Outgoing, Raft, ReadRounds, SoftState, StateRole, Stated, StatedMembers,
 };
 pub use read::ReadState;
 pub use storage::{InitialState, Storage};

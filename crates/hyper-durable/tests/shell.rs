@@ -1375,6 +1375,16 @@ impl LogStore for Holding {
         self.inner.visit(low, high, page, visit)
     }
 
+    fn visit_batches(
+        &self,
+        low: u64,
+        high: u64,
+        page: u64,
+        visit: &mut dyn FnMut(&[EntryRef<'_>]) -> bool,
+    ) -> Result<(), StorageError> {
+        self.inner.visit_batches(low, high, page, visit)
+    }
+
     fn proposals(&self, into: &mut Vec<Entry>) -> Result<(), StorageError> {
         self.inner.proposals(into)
     }
@@ -3569,4 +3579,449 @@ fn witness_conf_change_snapshot_and_compact_reopen_preserve_configuration() {
         boom.install_configuration(Point { index: 1, term: 1 }, &expected_conf)
             .is_err()
     );
+}
+
+/// Custom `StateMachine` overriding `apply_batch` to record exact batch slices delivered per call,
+/// optional `acts_at_start` predicate, and optional `Fatal` injection.
+#[derive(Clone)]
+struct BatchMachine {
+    conf: ConfState,
+    durable: Point,
+    batches: Vec<Vec<(u64, Vec<u8>)>>,
+    acts_prefix: Option<&'static [u8]>,
+    fail_on: Option<&'static [u8]>,
+}
+
+impl BatchMachine {
+    fn new(conf: ConfState) -> Self {
+        Self {
+            conf,
+            durable: Point::default(),
+            batches: Vec::new(),
+            acts_prefix: None,
+            fail_on: None,
+        }
+    }
+}
+
+impl StateMachine for BatchMachine {
+    type Answer = (u64, Vec<u8>);
+
+    fn apply(
+        &mut self,
+        entry: &EntryRef<'_>,
+        answers: &mut Vec<Self::Answer>,
+    ) -> Result<(), Fatal> {
+        if let Some(fail) = self.fail_on
+            && entry.data == fail
+        {
+            return Err(Fatal("batch boom"));
+        }
+        if !entry.data.is_empty() {
+            answers.push((entry.index, entry.data.to_vec()));
+        }
+        Ok(())
+    }
+
+    fn apply_batch(
+        &mut self,
+        entries: &[EntryRef<'_>],
+        answers: &mut Vec<Self::Answer>,
+    ) -> Result<(), Fatal> {
+        if let Some(fail) = self.fail_on
+            && entries.iter().any(|e| e.data == fail)
+        {
+            return Err(Fatal("batch boom"));
+        }
+        let mut recorded = Vec::with_capacity(entries.len());
+        for entry in entries {
+            recorded.push((entry.index, entry.data.to_vec()));
+            if !entry.data.is_empty() {
+                answers.push((entry.index, entry.data.to_vec()));
+            }
+        }
+        self.batches.push(recorded);
+        Ok(())
+    }
+
+    fn apply_change(
+        &mut self,
+        at: Point,
+        _change: &ConfChangeV2,
+        configuration: &ConfState,
+    ) -> Result<(), Fatal> {
+        self.conf = configuration.clone();
+        self.durable = at;
+        Ok(())
+    }
+
+    fn durable(&self) -> Point {
+        self.durable
+    }
+
+    fn configuration(&self) -> &ConfState {
+        &self.conf
+    }
+
+    fn acts_at_start(&self, entry: &EntryRef<'_>) -> bool {
+        self.acts_prefix
+            .is_some_and(|prefix| entry.data.starts_with(prefix))
+    }
+
+    fn image(&mut self, _into: &mut Vec<u8>) -> Result<(Point, ConfState), Fatal> {
+        Err(Fatal("no image"))
+    }
+
+    fn image_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    fn install(&mut self, _image: &[u8], at: Point, c: &ConfState) -> Result<(), Fatal> {
+        self.durable = at;
+        self.conf = c.clone();
+        Ok(())
+    }
+
+    fn persist(&mut self) -> Result<(), Fatal> {
+        Ok(())
+    }
+}
+
+fn pump_batch(r: &mut Replica<SimStore, BatchMachine, Unbounded>) -> Output<(u64, Vec<u8>)> {
+    let mut all = Output::default();
+    let mut out = Output::default();
+    for _ in 0..10_000 {
+        out.clear();
+        let driven = r.drive(now(), waker(), &mut out).unwrap();
+        all.messages.append(&mut out.messages);
+        all.answers.append(&mut out.answers);
+        let mut made = false;
+        while r.log_mut().make_durable() {
+            made = true;
+        }
+        if !made && !driven.more && driven.out == 0 && r.log_mut().unanswered() == 0 {
+            return all;
+        }
+    }
+    panic!("batch replica never rested");
+}
+
+#[test]
+fn apply_batch_delivers_contiguous_batches_and_preserves_answer_order() {
+    // 1) SimStore: multiple normal entries arrive in one contiguous apply_batch call.
+    let s = settings(1, 7);
+    let mut r = Replica::open(
+        &s,
+        SimStore::new(4),
+        BatchMachine::new(voters(&[1])),
+        Unbounded,
+    )
+    .unwrap();
+    r.campaign().unwrap();
+    pump_batch(&mut r);
+    r.machine_mut().batches.clear();
+
+    for i in 1..=5u8 {
+        r.propose(Vec::new(), vec![b'e', i]).unwrap();
+    }
+    let out = pump_batch(&mut r);
+    assert_eq!(r.machine().batches.len(), 1);
+    assert_eq!(r.machine().batches[0].len(), 5);
+    assert_eq!(
+        out.answers
+            .iter()
+            .map(|(_, d)| d.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            vec![b'e', 1],
+            vec![b'e', 2],
+            vec![b'e', 3],
+            vec![b'e', 4],
+            vec![b'e', 5]
+        ]
+    );
+    assert!(out.answers.windows(2).all(|w| w[0].0 < w[1].0));
+
+    // 2) GroupStore over hyper-log Fetched buffers (zero payload copy): contiguous batch in one call!
+    let log_cfg = hyper_log::Config {
+        segment_bytes: 16 * 4096,
+        max_segments: 64,
+        max_groups: 4,
+        group_entries: 1 << 12,
+        group_bytes: 1 << 24,
+        group_cache: 1 << 20,
+        queue_submissions: 64,
+        waits: hyper_log::Waits::Never,
+    };
+    let log = hyper_log::Log::create(support::device::sim_file(21), log_cfg, 1).unwrap();
+    let store = hyper_durable::GroupStore::claim(&log, 1).unwrap();
+    let mut gs = Replica::open(&s, store, BatchMachine::new(voters(&[1])), Unbounded).unwrap();
+    let (tell, woken) = std::sync::mpsc::sync_channel(1024);
+    let (wk, _wake_count) = hyper_measure::wake::waker(0, tell);
+    gs.campaign().unwrap();
+    loop {
+        let mut o = Output::default();
+        let d = gs.drive(now(), &wk, &mut o).unwrap();
+        if d.more {
+            continue;
+        }
+        if gs.in_flight() == 0 && !gs.catching_up() {
+            break;
+        }
+        woken.recv().unwrap();
+    }
+    assert!(gs.is_leader());
+    gs.machine_mut().batches.clear();
+    for i in 1..=4u8 {
+        gs.propose(Vec::new(), vec![b'g', i]).unwrap();
+    }
+    let mut g_answers = Vec::new();
+    loop {
+        let mut o = Output::default();
+        let d = gs.drive(now(), &wk, &mut o).unwrap();
+        g_answers.extend(o.answers);
+        if d.more {
+            continue;
+        }
+        if gs.in_flight() == 0 && !gs.catching_up() {
+            break;
+        }
+        woken.recv().unwrap();
+    }
+    assert_eq!(gs.machine().batches.len(), 1);
+    assert_eq!(gs.machine().batches[0].len(), 4);
+    assert_eq!(
+        g_answers.iter().map(|(_, d)| d.clone()).collect::<Vec<_>>(),
+        vec![vec![b'g', 1], vec![b'g', 2], vec![b'g', 3], vec![b'g', 4]]
+    );
+}
+
+#[test]
+fn apply_batch_splits_at_conf_change_acts_at_start_and_page_and_halts_on_fatal() {
+    // 1) ConfChange boundary split: [n1, n2, ConfChange, n3, n4] -> batch(2), change, batch(2).
+    let mut s = settings(1, 7);
+    s.core.apply_unpersisted = true;
+    let mut r = Replica::open(
+        &s,
+        SimStore::new(4),
+        BatchMachine::new(voters(&[1])),
+        Unbounded,
+    )
+    .unwrap();
+    r.campaign().unwrap();
+    pump_batch(&mut r);
+    r.machine_mut().batches.clear();
+
+    r.propose(Vec::new(), b"n1".to_vec()).unwrap();
+    r.propose(Vec::new(), b"n2".to_vec()).unwrap();
+    r.change(Vec::new(), &change(ConfChangeType::AddLearnerNode, 2))
+        .unwrap();
+    r.propose(Vec::new(), b"n3".to_vec()).unwrap();
+    r.propose(Vec::new(), b"n4".to_vec()).unwrap();
+    let out = pump_batch(&mut r);
+    let sizes: Vec<usize> = r.machine().batches.iter().map(Vec::len).collect();
+    assert_eq!(sizes, vec![2, 2]);
+    assert_eq!(
+        out.answers
+            .iter()
+            .map(|(_, d)| d.as_slice())
+            .collect::<Vec<_>>(),
+        vec![b"n1", b"n2", b"n3", b"n4"]
+    );
+
+    // 2) acts_at_start fence boundary split on unpersisted leader entries.
+    let mut s2 = settings(1, 9);
+    s2.core.apply_unpersisted = true;
+    let mut m2 = BatchMachine::new(voters(&[1, 2, 3]));
+    m2.acts_prefix = Some(b"fence:");
+    let mut r2 = Replica::open(&s2, SimStore::new(4), m2, Unbounded).unwrap();
+    r2.campaign().unwrap();
+    for asked in [MessageType::MsgRequestPreVote, MessageType::MsgRequestVote] {
+        let answer = match asked {
+            MessageType::MsgRequestPreVote => MessageType::MsgRequestPreVoteResponse,
+            _ => MessageType::MsgRequestVoteResponse,
+        };
+        let out = pump_batch(&mut r2);
+        for m in out.messages {
+            if m.msg_type == asked {
+                r2.step(Message {
+                    msg_type: answer,
+                    from: m.to,
+                    to: 1,
+                    term: m.term,
+                    ..Message::default()
+                })
+                .unwrap();
+            }
+        }
+    }
+    pump_batch(&mut r2);
+    assert!(r2.is_leader());
+    let noop_idx = r2.core().raft.log().last_index().unwrap();
+    let noop_term = r2.term();
+    for from in [2u64, 3] {
+        r2.step(Message {
+            msg_type: MessageType::MsgAppendResponse,
+            from,
+            to: 1,
+            term: noop_term,
+            index: noop_idx,
+            ..Message::default()
+        })
+        .unwrap();
+    }
+    pump_batch(&mut r2);
+    r2.machine_mut().batches.clear();
+
+    r2.propose(Vec::new(), b"pre1".to_vec()).unwrap();
+    r2.propose(Vec::new(), b"pre2".to_vec()).unwrap();
+    r2.propose(Vec::new(), b"fence:x".to_vec()).unwrap();
+    r2.propose(Vec::new(), b"post1".to_vec()).unwrap();
+    let mut out = Output::default();
+    r2.drive(now(), waker(), &mut out).unwrap();
+    let last_idx = r2.core().raft.log().last_index().unwrap();
+    let term = r2.term();
+    for from in [2u64, 3] {
+        r2.step(Message {
+            msg_type: MessageType::MsgAppendResponse,
+            from,
+            to: 1,
+            term,
+            index: last_idx,
+            ..Message::default()
+        })
+        .unwrap();
+    }
+    out.clear();
+    r2.drive(now(), waker(), &mut out).unwrap();
+    // [pre1, pre2] applied in one batch BEFORE fence:x; fence:x + post1 wait behind commit fence!
+    assert_eq!(r2.machine().batches.len(), 1);
+    assert_eq!(r2.machine().batches[0].len(), 2);
+    assert_eq!(r2.applied().index, last_idx - 2);
+    assert!(r2.behind_fence().is_some());
+
+    // Make durable -> fence lifts and [fence:x, post1] arrive in one batch.
+    pump_batch(&mut r2);
+    assert_eq!(r2.applied().index, last_idx);
+    assert_eq!(r2.machine().batches.len(), 2);
+    assert_eq!(r2.machine().batches[1].len(), 2);
+
+    // 3) page budget splits contiguous batches cleanly (2 + 2 + 1).
+    let entry_bytes = hyper_raft::wire::ENTRY_FIXED_BYTES as u64 + 4;
+    let mut s3 = settings(1, 7);
+    s3.core.max_committed_size_per_ready = entry_bytes * 2;
+    let mut r3 = Replica::open(
+        &s3,
+        SimStore::new(4),
+        BatchMachine::new(voters(&[1])),
+        Unbounded,
+    )
+    .unwrap();
+    r3.campaign().unwrap();
+    pump_batch(&mut r3);
+    r3.machine_mut().batches.clear();
+    for i in 1..=5u8 {
+        r3.propose(Vec::new(), vec![b'p', b'0' + i, 0, 0]).unwrap();
+    }
+    let out3 = pump_batch(&mut r3);
+    let page_sizes: Vec<usize> = r3.machine().batches.iter().map(Vec::len).collect();
+    assert_eq!(page_sizes, vec![2, 2, 1]);
+    assert_eq!(out3.answers.len(), 5);
+
+    // 4) Err(Fatal) from apply_batch fences without advancing applied into the failed batch.
+    let mut m4 = BatchMachine::new(voters(&[1]));
+    m4.fail_on = Some(b"boom");
+    let mut r4 = Replica::open(&settings(1, 7), SimStore::new(4), m4, Unbounded).unwrap();
+    r4.campaign().unwrap();
+    pump_batch(&mut r4);
+    r4.propose(Vec::new(), b"good1".to_vec()).unwrap();
+    r4.propose(Vec::new(), b"good2".to_vec()).unwrap();
+    pump_batch(&mut r4);
+    let safe_applied = r4.applied();
+
+    r4.propose(Vec::new(), b"good3".to_vec()).unwrap();
+    r4.propose(Vec::new(), b"boom".to_vec()).unwrap();
+    r4.propose(Vec::new(), b"after".to_vec()).unwrap();
+    let mut fenced_err = None;
+    for _ in 0..100 {
+        let mut o = Output::default();
+        match r4.drive(now(), waker(), &mut o) {
+            Ok(_) => while r4.log_mut().make_durable() {},
+            Err(err) => {
+                fenced_err = Some(err);
+                break;
+            }
+        }
+    }
+    assert!(matches!(
+        fenced_err,
+        Some(ReplicaError::Fenced(Cause::Machine(Fatal("batch boom"))))
+    ));
+    assert_eq!(r4.applied(), safe_applied);
+}
+
+#[test]
+fn additive_replica_ergonomics_work_as_designed() {
+    // 1) suspect_held / trust_held on Ticks (0005), quiet read-back (0007), grow_members (0006),
+    //    set_max_size_per_msg (0012).
+    let mut s = settings(1, 7);
+    s.elections = hyper_raft::Elections::Ticks;
+    s.core.max_uncommitted_size = 8192;
+    let mut r = Replica::open(
+        &s,
+        SimStore::new(4),
+        Kv::new(voters(&[1, 2, 3]), false),
+        Unbounded,
+    )
+    .unwrap();
+    assert!(matches!(r.suspect(2), Err(ReplicaError::Refused(_))));
+    r.suspect_held(2).unwrap();
+    r.trust_held(2).unwrap();
+
+    r.set_quiet(std::time::Duration::from_millis(42));
+    assert_eq!(r.quiet(), std::time::Duration::from_millis(42));
+
+    let cur_members = r.core().raft.config().limits.members;
+    assert!(!r.grow_members(cur_members));
+    assert!(r.grow_members(cur_members + 4));
+    assert_eq!(r.core().raft.config().limits.members, cur_members + 4);
+
+    r.set_max_size_per_msg(4096).unwrap();
+    assert_eq!(r.core().raft.config().max_size_per_msg, 4096);
+    assert!(matches!(
+        r.set_max_size_per_msg(16384),
+        Err(ReplicaError::Refused(hyper_raft::Error::Settings(_)))
+    ));
+    assert_eq!(r.core().raft.config().max_size_per_msg, 4096);
+
+    // 2) hold_apply / apply_held (0010): holds committed entries beside fence without spinning
+    //    driven.more, keeps ticking/writing, and applies cleanly once lifted.
+    let s2 = settings(1, 7);
+    let mut r2 = Replica::open(
+        &s2,
+        SimStore::new(4),
+        Kv::new(voters(&[1]), false),
+        Unbounded,
+    )
+    .unwrap();
+    r2.campaign().unwrap();
+    pump(&mut r2);
+    let before = r2.applied().index;
+    assert!(!r2.apply_held());
+    r2.hold_apply(true);
+    assert!(r2.apply_held());
+
+    r2.propose(Vec::new(), b"held1".to_vec()).unwrap();
+    r2.propose(Vec::new(), b"held2".to_vec()).unwrap();
+    let out_while_held = pump(&mut r2);
+    assert!(out_while_held.answers.is_empty());
+    assert_eq!(r2.applied().index, before);
+    assert!(r2.core().apply_paused());
+
+    r2.hold_apply(false);
+    assert!(!r2.apply_held());
+    let out_after_lift = pump(&mut r2);
+    assert_eq!(out_after_lift.answers.len(), 2);
+    assert_eq!(r2.applied().index, before + 2);
+    assert!(!r2.core().apply_paused());
 }

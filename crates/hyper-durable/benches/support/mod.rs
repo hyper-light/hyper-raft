@@ -37,7 +37,7 @@ use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use hyper_block::DiskError;
-use hyper_block::block::{BlockFile, Durable};
+use hyper_block::block::{Barrier, BlockFile, Durable};
 use hyper_block::buf::Alignment;
 use hyper_block::file::{CachingRequest, DeviceFile};
 use hyper_block::scratch::Scratch;
@@ -175,6 +175,9 @@ impl BlockFile for Member {
     }
     fn sync_data(&self) -> Result<(), DiskError> {
         each!(self, f => f.sync_data())
+    }
+    fn barrier_data(&self) -> Result<Barrier, DiskError> {
+        each!(self, f => f.barrier_data())
     }
     fn fills_new_space(&self) -> bool {
         each!(self, f => f.fills_new_space())

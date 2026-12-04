@@ -806,8 +806,14 @@ impl<F: BlockFile> Device<F> {
         self.costs.flush.add(flush_ns);
 
         // Both the frame and its confirmation are now durable under the single sync_data().
-        // Queue Completion::Frame before Carrier::run queues Completion::Confirm so the owner
-        // always processes them in order before any newly woken caller's next message.
+        // Move `f.before` into `answers` BEFORE constructing `Completion::Frame` so the emptied
+        // `Vec<Answering>` (with its retained heap capacity) rides back to `Owner::written` via
+        // `flushed_word.before` and is recycled into `buffers.answering`, matching the unbarriered
+        // path (zero steady-state allocations). Queue `Completion::Frame` before `Carrier::run`
+        // queues `Completion::Confirm` so the owner processes them in order before any newly woken
+        // caller's next message.
+        let before_len = answers.len();
+        answers.append(&mut f.before);
         let flushed_word = Completion::Frame {
             frame: f.frame,
             record: f.record,
@@ -815,12 +821,13 @@ impl<F: BlockFile> Device<F> {
             result: Ok(()),
             timing,
             confirming: true,
-            before: Vec::new(),
+            before: f.before,
             these: Vec::new(),
         };
         if publish_flushed(flushed_word, lines) {
-            answers.append(&mut f.before);
             answers.append(&mut f.these);
+        } else {
+            answers.truncate(before_len);
         }
         let confirm_write_ns = stats::nanos(confirm_started, confirm_written);
         let confirm_timing = Timing {

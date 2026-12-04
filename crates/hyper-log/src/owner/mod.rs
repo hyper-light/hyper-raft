@@ -920,7 +920,12 @@ impl<F: BlockFile + 'static> Owner<F> {
                 self.give_confirm(record);
                 self.tally.job(&timing, false);
                 self.flushing_since = None;
-                self.confirmed(result, these, timing.flushed_at);
+                self.confirmed(
+                    result,
+                    these,
+                    timing.flushed_at,
+                    timing.barrier_confirmation,
+                );
             }
             Completion::Fill { result, timing } => {
                 self.tally.job(&timing, false);

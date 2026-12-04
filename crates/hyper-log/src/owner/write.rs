@@ -1350,6 +1350,7 @@ impl<F: BlockFile + 'static> Owner<F> {
         result: Result<(), LogError>,
         these: Vec<Answering>,
         durable: Option<Instant>,
+        barrier: bool,
     ) {
         let Phase::Confirming { mut frame, forget } =
             std::mem::replace(&mut self.phase, Phase::Idle)
@@ -1365,7 +1366,17 @@ impl<F: BlockFile + 'static> Owner<F> {
         if backlog == 0 && self.schedule.held.is_empty() && self.unconfirmed.is_none() {
             self.end_busy_period();
         }
+        // Under a barriered solo confirmation (`Device::frame_barriered`), `before` (settled in
+        // `Owner::written`) and `these` (settled here) were answered simultaneously after the
+        // single `sync_data()`. Keep their sum in `schedule.answered` so `Anticipation` waits for
+        // all simultaneously-answered submitters rather than cutting off at half and splitting
+        // closed-loop batches across two frames.
         self.schedule.answered = match result {
+            Ok(()) if barrier => {
+                self.schedule
+                    .answered
+                    .saturating_add(self.settle(frame, Ok(()), durable))
+            }
             Ok(()) => self.settle(frame, Ok(()), durable),
             Err(_) => {
                 self.fence();
@@ -2006,6 +2017,67 @@ mod tests {
         assert_eq!(rig.owner.schedule.frames, 2);
         assert!(!rig.owner.state.groups.contains_key(&1));
         assert!(!rig.owner.state.damaged.contains_key(&1));
+        let _ = rig.into_file();
+    }
+
+    #[test]
+    fn barrier_confirm_accumulates_answered_and_recycles_before_answers_capacity() {
+        let mut rig = Rig::new(401, 8, true, Waits::Never);
+        // Frame 1: 3 groups submitted, then Frame 2's 2 groups arrive while Frame 1 is on the
+        // device (`tell_more`), leaving Frame 1 unconfirmed (`before = 3`).
+        let mut p1 = Vec::new();
+        for g in 1u8..=3 {
+            p1.push(rig.push(u128::from(g), entry_update(1, 1, g), Marks::default()));
+        }
+        rig.owner.agenda.step = true;
+        rig.owner.step();
+        let (job1, doer1) = rig.owner.io.pop_front().expect("frame 1 queued");
+        let dev1 = rig.owner.device.take().expect("device available");
+        rig.owner.start(job1, doer1, dev1);
+
+        // Enqueue Frame 2's 2 groups while Frame 1 is in flight -> `tell_more` fires so Frame 1
+        // skips solo confirm and remains in `unconfirmed`.
+        let mut p2 = Vec::new();
+        for g in 4u8..=5 {
+            p2.push(rig.push(u128::from(g), entry_update(1, 1, g), Marks::default()));
+        }
+        rig.owner.tell_more();
+        let carrier1 = rig.requests.try_recv().expect("frame 1 dispatched");
+        carrier1.run(&rig.lines);
+        while rig.owner.arrived() {
+            while let Some(h) = rig.owner.deferred.pop_front() {
+                rig.owner.hear(h);
+            }
+        }
+        assert!(rig.owner.unconfirmed.is_some());
+        assert_eq!(rig.owner.tally.barrier_confirmations, 0);
+
+        // Frame 2 now runs as a solo barriered frame confirming both Frame 1 (`before = 3`) and
+        // Frame 2 (`these = 2`) under one `sync_data()`.
+        rig.owner.step();
+        let (job2, doer2) = rig.owner.io.pop_front().expect("frame 2 queued");
+        let dev2 = rig.owner.device.take().expect("device available");
+        rig.owner.start(job2, doer2, dev2);
+        let carrier2 = rig.requests.try_recv().expect("frame 2 dispatched");
+        carrier2.run(&rig.lines);
+        while rig.owner.arrived() {
+            while let Some(h) = rig.owner.deferred.pop_front() {
+                rig.owner.hear(h);
+            }
+        }
+        assert_eq!(rig.owner.tally.barrier_confirmations, 1);
+        assert_eq!(
+            rig.owner.schedule.answered, 5,
+            "barriered solo confirm must sum simultaneously-answered `before` (3) + `these` (2)"
+        );
+        assert!(
+            rig.owner.buffers.answering.len() >= 2,
+            "both `before` and `these` answer Vec capacities must be recycled (got {})",
+            rig.owner.buffers.answering.len()
+        );
+        for p in p1.into_iter().chain(p2) {
+            assert!(matches!(p.poll(), Some(Ok(()))));
+        }
         let _ = rig.into_file();
     }
 }

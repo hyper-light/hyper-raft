@@ -520,17 +520,29 @@ fn fault(e: &LogError) -> Fault {
     }
 }
 
-/// An entry's bytes in the log: its kind, its context's length, its context and its data.
-pub fn encode_entry(entry: &Entry) -> Option<Vec<u8>> {
+/// Encodes `entry` into `buf` (cleared first, reserving exact capacity only when `buf` lacks it),
+/// matching [`encode_entry`]. Returns `None` if lengths exceed `u32` or `usize`.
+pub fn encode_entry_into(entry: &Entry, buf: &mut Vec<u8>) -> Option<()> {
     let context_len = u32::try_from(entry.context.len()).ok()?;
     let len = ENTRY_OVERHEAD
         .checked_add(entry.context.len())?
         .checked_add(entry.data.len())?;
-    let mut out = Vec::with_capacity(len);
-    out.push(entry.entry_type.byte());
-    out.extend_from_slice(&context_len.to_le_bytes());
-    out.extend_from_slice(&entry.context);
-    out.extend_from_slice(&entry.data);
+    buf.clear();
+    if buf.capacity() < len {
+        buf.try_reserve_exact(len).ok()?;
+    }
+    let [l0, l1, l2, l3] = context_len.to_le_bytes();
+    let hdr = [entry.entry_type.byte(), l0, l1, l2, l3];
+    buf.extend_from_slice(&hdr);
+    buf.extend_from_slice(&entry.context);
+    buf.extend_from_slice(&entry.data);
+    Some(())
+}
+
+/// An entry's bytes in the log: its kind, its context's length, its context and its data.
+pub fn encode_entry(entry: &Entry) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    encode_entry_into(entry, &mut out)?;
     Some(out)
 }
 
@@ -563,9 +575,12 @@ fn hard_to_log(h: HardState) -> hyper_log::HardState {
     }
 }
 
-/// `write` as one update of the log: the one copy of what the core lent.
-fn update_of(write: &Write<'_>) -> Result<Update, Fault> {
-    let encoded = |e: &Entry| encode_entry(e).ok_or(Fault::Failed("an entry past what u32 counts"));
+/// `write` as one update of the log: the one copy of what the core lent, reusing spare entry
+/// byte buffers from `group` for steady-state zero-allocation encoding.
+fn update_of<F: BlockFile + 'static>(
+    write: &Write<'_>,
+    group: &mut GroupLog<F>,
+) -> Result<Update, Fault> {
     let no_memory = |_| Fault::Failed("no memory for a write");
     // Each list is reserved at its exact length before it is filled: collected through a
     // `Result`, an iterator gives no lower bound, and the list grew by reallocation (traced at
@@ -577,9 +592,16 @@ fn update_of(write: &Write<'_>) -> Result<Update, Fault> {
                 .try_reserve_exact(entries.len())
                 .map_err(no_memory)?;
             for e in entries {
+                let len = ENTRY_OVERHEAD
+                    .checked_add(e.context.len())
+                    .and_then(|n| n.checked_add(e.data.len()))
+                    .ok_or(Fault::Failed("an entry past what u32 counts"))?;
+                let mut buf = group.take_entry_buf(len);
+                encode_entry_into(e, &mut buf)
+                    .ok_or(Fault::Failed("an entry past what u32 counts"))?;
                 encoded_entries.push(hyper_log::Entry {
                     term: e.term,
-                    bytes: encoded(e)?,
+                    bytes: buf,
                 });
             }
             Some(hyper_log::Entries {
@@ -594,10 +616,11 @@ fn update_of(write: &Write<'_>) -> Result<Update, Fault> {
         .try_reserve_exact(write.proposals.len())
         .map_err(no_memory)?;
     for p in write.proposals {
+        let bytes = encode_entry(p).ok_or(Fault::Failed("an entry past what u32 counts"))?;
         proposals.push(Proposal {
             index: p.index,
             term: p.term,
-            bytes: encoded(p)?,
+            bytes,
         });
     }
     Ok(Update {
@@ -811,7 +834,7 @@ impl<F: BlockFile + 'static> LogStore for GroupStore<F> {
     }
 
     fn submit(&mut self, write: &Write<'_>, waker: &Waker) -> Result<(), Fault> {
-        let update = update_of(write)?;
+        let update = update_of(write, &mut self.group)?;
         let parts = self.group.parts(update).map_err(|e| fault(&e))?;
         self.writes.push_back(Parts {
             total: parts.len(),
@@ -852,7 +875,7 @@ impl<F: BlockFile + 'static> LogStore for GroupStore<F> {
     }
 
     fn write_now(&mut self, write: &Write<'_>) -> Result<(), Fault> {
-        let update = update_of(write)?;
+        let update = update_of(write, &mut self.group)?;
         let parts = self.group.parts(update).map_err(|e| fault(&e))?;
         for part in parts {
             self.group.write(part).map_err(|e| fault(&e))?;

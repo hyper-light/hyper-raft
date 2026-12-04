@@ -710,7 +710,7 @@ dependencies = [
 name = "hyper-block"
 version = "0.1.0"
 dependencies = [
- "crc32c",
+ "crc-fast",
  "getrandom 0.4.3",
  "hyper-measure",
  "hyper-rt",
@@ -802,7 +802,7 @@ dependencies = [
 name = "hyper-log"
 version = "0.1.0"
 dependencies = [
- "crc32c",
+ "crc-fast",
  "getrandom 0.4.3",
  "hyper-block",
  "hyper-measure",
@@ -890,7 +890,7 @@ dependencies = [
 name = "hyper-raft"
 version = "0.1.0"
 dependencies = [
- "crc32c",
+ "crc-fast",
  "hyper-check",
  "hyper-measure",
  "hyper-raft",

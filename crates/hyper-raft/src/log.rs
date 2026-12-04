@@ -44,17 +44,94 @@ pub struct Unstable {
 fn position(index: u64, offset: u64) -> Option<usize> {
     usize::try_from(index.checked_sub(offset)?).ok()
 }
-/// A copy that refuses where a clone would abort.
-pub(crate) fn copy_entry(entry: &Entry) -> Result<Entry> {
-    let mut data = Vec::new();
-    data.try_reserve_exact(entry.data.len())
-        .map_err(|_| Error::Memory)?;
-    data.extend_from_slice(&entry.data);
-    let mut context = Vec::new();
-    context
-        .try_reserve_exact(entry.context.len())
-        .map_err(|_| Error::Memory)?;
-    context.extend_from_slice(&entry.context);
+/// Bounded pool of cleared entry byte vectors salvaged from recycled outgoing messages
+/// (`Outgoing::recycle`), reused by [`copy_entry_into`] in [`Log::slice_page_with`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SpareBufs {
+    bufs: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+impl SpareBufs {
+    /// Smallest step when growing the spare vector list (`Outgoing::SMALLEST`).
+    const GROW: usize = 4;
+
+    pub(crate) fn take(&mut self, min_cap: usize) -> Option<Vec<u8>> {
+        let best = self
+            .bufs
+            .iter()
+            .enumerate()
+            .filter(|(_, buf)| buf.capacity() >= min_cap)
+            .min_by_key(|(_, buf)| buf.capacity())
+            .map(|(idx, _)| idx)
+            .or_else(|| (!self.bufs.is_empty()).then(|| self.bufs.len().saturating_sub(1)))?;
+        let buf = self.bufs.swap_remove(best);
+        self.bytes = self.bytes.saturating_sub(buf.capacity());
+        Some(buf)
+    }
+
+    pub(crate) fn give(&mut self, mut buf: Vec<u8>, max_bufs: usize) {
+        let cap = buf.capacity();
+        if cap == 0 || self.bufs.len() >= max_bufs {
+            return;
+        }
+        if self.bufs.len() == self.bufs.capacity() {
+            let more = max_bufs.saturating_sub(self.bufs.len()).min(Self::GROW);
+            if self.bufs.try_reserve(more).is_err() {
+                return;
+            }
+        }
+        buf.clear();
+        self.bytes = self.bytes.saturating_add(cap);
+        self.bufs.push(buf);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.bufs = Vec::new();
+        self.bytes = 0;
+    }
+
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.bytes.saturating_add(
+            self.bufs
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Vec<u8>>()),
+        )
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        let sum = self
+            .bufs
+            .iter()
+            .fold(0usize, |acc, buf| acc.saturating_add(buf.capacity()));
+        if sum != self.bytes {
+            return Err(Error::Invariant(
+                "spare entry buffers are not what their counter says",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn copy_bytes(src: &[u8], spares: Option<&mut SpareBufs>) -> Result<Vec<u8>> {
+    if src.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut buf = spares
+        .and_then(|pool| pool.take(src.len()))
+        .unwrap_or_default();
+    if buf.capacity() < src.len() {
+        buf.try_reserve_exact(src.len())
+            .map_err(|_| Error::Memory)?;
+    }
+    buf.extend_from_slice(src);
+    Ok(buf)
+}
+
+/// A copy that refuses where a clone would abort, reusing spare entry byte buffers when given.
+pub(crate) fn copy_entry_into(entry: &Entry, mut spares: Option<&mut SpareBufs>) -> Result<Entry> {
+    let data = copy_bytes(&entry.data, spares.as_deref_mut())?;
+    let context = copy_bytes(&entry.context, spares)?;
     Ok(Entry {
         entry_type: entry.entry_type,
         term: entry.term,
@@ -62,6 +139,11 @@ pub(crate) fn copy_entry(entry: &Entry) -> Result<Entry> {
         data,
         context,
     })
+}
+
+/// A copy that refuses where a clone would abort.
+pub(crate) fn copy_entry(entry: &Entry) -> Result<Entry> {
+    copy_entry_into(entry, None)
 }
 /// Copies the entries after `into`'s, reserving for exactly that many: a
 /// page holds no spare room, whichever path builds it.
@@ -796,6 +878,9 @@ impl<S: Storage> Log<S> {
         self.page(index, max_bytes, max_entries)
             .map(|page| page.entries)
     }
+    pub(crate) fn has_unstable_room(&self) -> bool {
+        self.unstable.entries.len() < self.max_unstable
+    }
     /// As [`Log::entries`], with what the page's buffers hold and the bytes
     /// of its encodings, counted as it was chosen.
     pub(crate) fn page(&self, index: u64, max_bytes: u64, max_entries: usize) -> Result<Page> {
@@ -807,6 +892,23 @@ impl<S: Storage> Log<S> {
             .saturating_add(u64::try_from(max_entries).unwrap_or(u64::MAX))
             .min(last.saturating_add(1));
         self.slice_page(index, high, max_bytes, true)
+    }
+    /// As [`Log::page`], reusing cleared spare entry byte buffers from `spares`.
+    pub(crate) fn page_reusing(
+        &self,
+        index: u64,
+        max_bytes: u64,
+        max_entries: usize,
+        spares: &mut SpareBufs,
+    ) -> Result<Page> {
+        let last = self.last_index()?;
+        if index > last {
+            return Ok(Page::default());
+        }
+        let high = index
+            .saturating_add(u64::try_from(max_entries).unwrap_or(u64::MAX))
+            .min(last.saturating_add(1));
+        self.slice_page_with(index, high, max_bytes, true, Some(spares))
     }
     /// Whether a log that ends at `(last_index, term)` is at least as up to
     /// date as this one (Raft §5.4.1): a later last term, or the same and
@@ -1018,6 +1120,16 @@ impl<S: Storage> Log<S> {
     /// wherever it cuts and which are counted in that same walk where it
     /// does not.
     fn slice_page(&self, low: u64, high: u64, max_bytes: u64, charged: bool) -> Result<Page> {
+        self.slice_page_with(low, high, max_bytes, charged, None)
+    }
+    fn slice_page_with(
+        &self,
+        low: u64,
+        high: u64,
+        max_bytes: u64,
+        charged: bool,
+        mut spares: Option<&mut SpareBufs>,
+    ) -> Result<Page> {
         self.bounded(low, high)?;
         let mut entries = Vec::new();
         let mut payload = 0usize;
@@ -1082,7 +1194,7 @@ impl<S: Storage> Log<S> {
                 .try_reserve_exact(taken)
                 .map_err(|_| Error::Memory)?;
             for entry in tail.get(..taken).unwrap_or(&[]) {
-                let copy = copy_entry(entry)?;
+                let copy = copy_entry_into(entry, spares.as_deref_mut())?;
                 payload = payload.saturating_add(payload_of(&copy));
                 if count {
                     used = used.saturating_add(proto::encoded_bytes(&copy));

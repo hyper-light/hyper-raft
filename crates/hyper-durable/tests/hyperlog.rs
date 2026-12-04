@@ -869,3 +869,42 @@ fn a_group_stopped_with_its_compaction_out_opens_again_at_once() {
         );
     }
 }
+
+#[test]
+fn group_store_steady_state_reuses_evicted_entry_buffers_and_encode_entry_into_matches() {
+    let entry = hyper_raft::proto::Entry {
+        entry_type: hyper_raft::proto::EntryType::EntryConfChangeV2,
+        term: 4,
+        index: 7,
+        context: b"ctx-bytes".to_vec(),
+        data: vec![0x7b; 256],
+    };
+    let expected = hyper_durable::encode_entry(&entry).unwrap();
+    let mut scratch = Vec::with_capacity(expected.len() + 64);
+    scratch.extend_from_slice(b"stale-prefix");
+    hyper_durable::encode_entry_into(&entry, &mut scratch).unwrap();
+    assert_eq!(scratch, expected);
+    assert_eq!(scratch.capacity(), expected.len() + 64);
+
+    // Closed-loop writes on a tiny group cache evict old buffers back into `GroupLog`'s pool
+    // and steady-state writes reuse them cleanly with full round-trip fidelity.
+    let log = Log::create(sim_file(99), config(16, 128), 1).unwrap();
+    let (mut r, waker, woken) = sole(&log);
+    settle(&mut r, &waker, &woken);
+    let mut payloads = Vec::new();
+    for i in 0..16u8 {
+        let p = vec![i.wrapping_add(1); 256];
+        payloads.push(p.clone());
+        r.propose(Vec::new(), p).unwrap();
+        settle(&mut r, &waker, &woken);
+    }
+    let committed: Vec<Vec<u8>> = r
+        .machine()
+        .now
+        .entries
+        .iter()
+        .filter(|(_, _, data)| !data.is_empty())
+        .map(|(_, _, data)| data.clone())
+        .collect();
+    assert_eq!(committed, payloads);
+}

@@ -557,6 +557,8 @@ pub(crate) struct HeldCommit {
     pub(crate) through: u64,
     /// The held answers waiting to be taken: at most one, the newest, to the leader.
     pub(crate) out: Vec<Message>,
+    /// Single spare vector reused for `out` across held answers, cleared on [`Raft::trim`].
+    pub(crate) spare: Vec<Message>,
     /// Members the owner says are suspected, in order, at most the configuration's members.
     pub(crate) suspected: Vec<NodeId>,
     /// Its owner stopped its held answers ahead of a planned stop ([`Raft::quiet_held`]): its
@@ -569,6 +571,20 @@ pub(crate) struct HeldCommit {
     /// While `mark` lasts: what storage found the log to lack, kept apart from it, since it ends
     /// by hyper-log's own rule and no narrowing narrows it.
     pub(crate) storage: Option<Lost>,
+}
+
+impl HeldCommit {
+    pub(crate) fn trim(&mut self) {
+        self.spare = Vec::new();
+        self.out.shrink_to_fit();
+    }
+
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.out
+            .capacity()
+            .saturating_add(self.spare.capacity())
+            .saturating_mul(std::mem::size_of::<Message>())
+    }
 }
 
 /// What the fast track did at a member since it opened.
@@ -866,6 +882,9 @@ pub struct Outgoing {
     /// write may be out ([`Limits::readies_in_flight`]), since each such
     /// write holds a queue the member gave until the owner gives it back.
     spares: Vec<Vec<Message>>,
+    /// Cleared entry payload/context buffers salvaged from recycled messages, reused by
+    /// `Log::page_reusing` and cleared on [`Outgoing::trim`].
+    spare_bufs: crate::log::SpareBufs,
 }
 impl Outgoing {
     /// The fewest slots a queue is given: what a tick of a three-member
@@ -892,7 +911,7 @@ impl Outgoing {
     pub fn payload(&self) -> usize {
         self.payload
     }
-    /// The bytes held, by capacity: the slots, the spare queues', and what
+    /// The bytes held, by capacity: the slots, the spare queues', spare entry buffers', and what
     /// the messages hold.
     pub fn resident_bytes(&self) -> usize {
         let spare_slots = self.spares.iter().fold(0usize, |slots, spare| {
@@ -908,6 +927,7 @@ impl Outgoing {
                     .saturating_mul(std::mem::size_of::<Vec<Message>>()),
             )
             .saturating_add(self.payload)
+            .saturating_add(self.spare_bufs.resident_bytes())
     }
     /// The most bytes the slots may grow by when `count` messages are
     /// queued. Doubling from a capacity `c` that holds `len <= c` until
@@ -919,6 +939,26 @@ impl Outgoing {
             .saturating_add(self.msgs.capacity())
             .saturating_add(count.saturating_mul(2))
             .saturating_mul(std::mem::size_of::<Message>())
+    }
+    pub(crate) fn spare_bufs_mut(&mut self) -> &mut crate::log::SpareBufs {
+        &mut self.spare_bufs
+    }
+    pub(crate) fn reserve_slots(&mut self, count: usize) -> Result<()> {
+        let needed = self.msgs.len().saturating_add(count);
+        while self.msgs.capacity() < needed {
+            let more = self.msgs.capacity().max(Self::SMALLEST);
+            self.msgs
+                .try_reserve_exact(more)
+                .map_err(|_| Error::Memory)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn checkpoint(&self) -> (usize, usize) {
+        (self.msgs.len(), self.payload)
+    }
+    pub(crate) fn rollback(&mut self, checkpoint: (usize, usize)) {
+        self.msgs.truncate(checkpoint.0);
+        self.payload = checkpoint.1;
     }
     /// Queues `message`, whose [`proto::message_bytes`] are `bytes`.
     fn push_counted(&mut self, message: Message, bytes: usize) -> Result<()> {
@@ -961,6 +1001,26 @@ impl Outgoing {
         let spare = self.spares.pop().unwrap_or_default();
         std::mem::replace(&mut self.msgs, spare)
     }
+    /// Salvages non-empty entry byte buffers from `emptied` into `spare_bufs` (up to `max_bufs`),
+    /// leaving `emptied` cleared with its outer vector capacity intact.
+    pub(crate) fn salvage_entry_bufs(&mut self, emptied: &mut Vec<Message>, max_bufs: usize) {
+        if emptied.is_empty() || max_bufs == 0 {
+            emptied.clear();
+            return;
+        }
+        for mut message in emptied.drain(..) {
+            for mut entry in message.entries.drain(..) {
+                if !entry.data.is_empty() {
+                    self.spare_bufs
+                        .give(std::mem::take(&mut entry.data), max_bufs);
+                }
+                if !entry.context.is_empty() {
+                    self.spare_bufs
+                        .give(std::mem::take(&mut entry.context), max_bufs);
+                }
+            }
+        }
+    }
     /// An owner gives back a queue it has emptied, so the room a burst grew
     /// stays with the member rather than being grown again from
     /// [`Outgoing::SMALLEST`]: it is the queue now if nothing waits and it
@@ -973,8 +1033,14 @@ impl Outgoing {
     /// again. Past `keep`, a queue with more room replaces the spare with
     /// the least. A queue of more than `most` slots, the most that may
     /// wait ([`Limits::pending_messages`]), or of none, is dropped.
-    pub(crate) fn recycle(&mut self, mut emptied: Vec<Message>, most: usize, keep: usize) {
-        emptied.clear();
+    pub(crate) fn recycle(
+        &mut self,
+        mut emptied: Vec<Message>,
+        most: usize,
+        keep: usize,
+        max_bufs: usize,
+    ) {
+        self.salvage_entry_bufs(&mut emptied, max_bufs);
         if emptied.capacity() > most {
             return;
         }
@@ -1003,10 +1069,12 @@ impl Outgoing {
         }
     }
     /// Gives back the room the queues hold past what waits ([`Raft::trim`]): the spares owners
-    /// gave back, and the queue's own slots past its messages. The room a burst grew is kept for
-    /// the next burst (`Outgoing::recycle`), and a member short of memory asks for it back.
+    /// gave back, spare entry buffers, and the queue's own slots past its messages. The room a
+    /// burst grew is kept for the next burst (`Outgoing::recycle`), and a member short of memory
+    /// asks for it back.
     pub(crate) fn trim(&mut self) {
         self.spares = Vec::new();
+        self.spare_bufs.clear();
         self.msgs.shrink_to_fit();
     }
     /// Whether the counter says what a walk of the messages says.
@@ -1019,7 +1087,7 @@ impl Outgoing {
                 "what waits to be taken is not what its counter says",
             ));
         }
-        Ok(())
+        self.spare_bufs.check()
     }
 }
 
@@ -1182,10 +1250,11 @@ impl<S: Storage> Outbox<'_, S> {
             // The page is bounded by its bytes, by what the member's
             // window has room for and by its entries, before any of it is
             // copied.
-            let entries = self.log.page(
+            let entries = self.log.page_reusing(
                 progress.next_index,
                 progress.page_bytes(self.max_bytes),
                 self.max_entries,
+                self.msgs.spare_bufs_mut(),
             );
             if !allow_empty
                 && entries
@@ -1302,10 +1371,11 @@ impl<S: Storage> Outbox<'_, S> {
     /// longer holds them.
     fn resend(&mut self, to: NodeId, after: u64, through: u64) -> Result<bool> {
         let held = usize::try_from(through.saturating_sub(after)).unwrap_or(usize::MAX);
-        let page = self.log.page(
+        let page = self.log.page_reusing(
             after.saturating_add(1),
             self.max_bytes,
             self.max_entries.min(held),
+            self.msgs.spare_bufs_mut(),
         );
         let term = self.log.term(after);
         let (Ok(term), Ok(page)) = (term, page) else {
@@ -1612,6 +1682,10 @@ impl<S: Storage> Raft<S> {
     pub fn trim(&mut self) {
         self.log.trim();
         self.msgs.trim();
+        self.held_commit.trim();
+        self.held.trim();
+        self.votes.trim();
+        self.decided.trim();
     }
     /// The storage this member reads.
     pub fn store(&self) -> &S {
@@ -2056,6 +2130,7 @@ impl<S: Storage> Raft<S> {
             )
             .saturating_add(self.tracker.resident_bytes())
             .saturating_add(self.log.unstable().resident_bytes())
+            .saturating_add(self.held_commit.resident_bytes())
             .saturating_add(
                 self.watch
                     .as_ref()
@@ -2380,24 +2455,28 @@ impl<S: Storage> Raft<S> {
         }
         Ok(())
     }
-    /// Whether `bytes` more of proposals may be held uncommitted; counted when
-    /// they may.
-    fn admit_uncommitted(&mut self, bytes: usize) -> bool {
+    /// Whether `bytes` more of proposals may be held uncommitted without mutating state.
+    pub(crate) fn can_admit_uncommitted(&self, bytes: usize) -> bool {
         if self.config.max_uncommitted_size == u64::MAX {
             return true;
         }
         let limit = usize::try_from(self.config.max_uncommitted_size).unwrap_or(usize::MAX);
         // An entry that states nothing is never refused, and one proposal
         // is always admitted.
-        if bytes == 0
+        bytes == 0
             || self.uncommitted_bytes == 0
             || bytes.saturating_add(self.uncommitted_bytes) <= limit
-        {
-            self.uncommitted_bytes = self.uncommitted_bytes.saturating_add(bytes);
-            true
-        } else {
-            false
+    }
+    /// Whether `bytes` more of proposals may be held uncommitted; counted when
+    /// they may.
+    fn admit_uncommitted(&mut self, bytes: usize) -> bool {
+        if !self.can_admit_uncommitted(bytes) {
+            return false;
         }
+        if self.config.max_uncommitted_size != u64::MAX {
+            self.uncommitted_bytes = self.uncommitted_bytes.saturating_add(bytes);
+        }
+        true
     }
     /// The last index when this member last became leader: entries above it
     /// are its own proposals, counted uncommitted until given to apply.
@@ -5498,9 +5577,14 @@ impl<S: Storage> Raft<S> {
                 .iter()
                 .all(|(_, promise, _)| promise.term == 0)
     }
-    /// The held answers waiting to be taken, to send at once (R-8).
+    /// The held answers waiting to be taken, to send at once (R-8), reusing a spare vector
+    /// across steady-state answers.
     pub(crate) fn take_held_answers(&mut self) -> Vec<Message> {
-        std::mem::take(&mut self.held_commit.out)
+        if self.held_commit.out.is_empty() {
+            return Vec::new();
+        }
+        let spare = std::mem::take(&mut self.held_commit.spare);
+        std::mem::replace(&mut self.held_commit.out, spare)
     }
     /// Whether held answers wait to be taken.
     pub(crate) fn has_held_answers(&self) -> bool {
@@ -5710,7 +5794,7 @@ mod outgoing {
             }
             filled(&mut out, 1);
             for emptied in away {
-                out.recycle(emptied, 1 << 16, keep);
+                out.recycle(emptied, 1 << 16, keep, 128);
             }
             assert_eq!(out.spares.len(), keep);
             let mut started_roomy = 0;
@@ -5733,19 +5817,45 @@ mod outgoing {
         let mut out = Outgoing::default();
         filled(&mut out, 1);
         for room in [8usize, 4, 16, 32] {
-            out.recycle(Vec::with_capacity(room), 1 << 16, 2);
+            out.recycle(Vec::with_capacity(room), 1 << 16, 2, 128);
         }
         let rooms: Vec<usize> = out.spares.iter().map(Vec::capacity).collect();
         assert_eq!(rooms, [16, 32]);
-        out.recycle(Vec::with_capacity(1 << 17), 1 << 16, 2);
+        out.recycle(Vec::with_capacity(1 << 17), 1 << 16, 2, 128);
         let rooms: Vec<usize> = out.spares.iter().map(Vec::capacity).collect();
         assert_eq!(rooms, [16, 32]);
         // An empty queue takes the most room given back; what it had becomes a spare.
         drop(out.take());
         assert_eq!(out.msgs.capacity(), 32);
-        out.recycle(Vec::with_capacity(64), 1 << 16, 2);
+        out.recycle(Vec::with_capacity(64), 1 << 16, 2, 128);
         assert_eq!(out.msgs.capacity(), 64);
         let rooms: Vec<usize> = out.spares.iter().map(Vec::capacity).collect();
         assert_eq!(rooms, [16, 32]);
+    }
+
+    #[test]
+    fn recycled_entry_buffers_are_salvaged_and_cleared_on_trim() {
+        let mut out = Outgoing::default();
+        let entry = crate::proto::Entry {
+            term: 1,
+            index: 1,
+            data: vec![7u8; 64],
+            context: vec![3u8; 16],
+            ..crate::proto::Entry::default()
+        };
+        let msg = Message {
+            entries: vec![entry],
+            ..Message::default()
+        };
+        out.recycle(vec![msg], 1 << 16, 1, 8);
+        assert!(out.spare_bufs.resident_bytes() >= 80);
+        out.check().unwrap();
+        let taken = out.spare_bufs_mut().take(64).unwrap();
+        assert!(taken.is_empty());
+        assert!(taken.capacity() >= 64);
+        out.check().unwrap();
+        out.trim();
+        assert_eq!(out.spare_bufs.resident_bytes(), 0);
+        out.check().unwrap();
     }
 }

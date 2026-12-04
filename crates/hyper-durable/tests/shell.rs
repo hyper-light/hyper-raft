@@ -4140,3 +4140,72 @@ fn additive_replica_ergonomics_work_as_designed() {
     r3.hold_apply(false);
     assert!(!r3.core().apply_paused());
 }
+
+#[test]
+fn a_batch_proposed_as_one_message_is_written_once_and_refused_whole() {
+    let mut r = sole(2, Bytes::new(1 << 20), |_| {});
+    let last = r.core().raft.log().last_index().unwrap();
+    let before = r.writes();
+    r.propose_batch(vec![
+        (Vec::new(), b"a".to_vec()),
+        (Vec::new(), b"b".to_vec()),
+        (Vec::new(), b"c".to_vec()),
+    ])
+    .unwrap();
+    assert_eq!(r.core().raft.log().last_index().unwrap(), last + 3);
+    pump(&mut r);
+    assert_eq!(
+        r.writes().readies - before.readies,
+        1,
+        "one write of the batch"
+    );
+    let applied: Vec<(u64, Vec<u8>)> = r
+        .machine()
+        .now
+        .entries
+        .iter()
+        .filter(|(index, _, _)| *index > last)
+        .map(|(index, _, data)| (*index, data.clone()))
+        .collect();
+    assert_eq!(
+        applied,
+        vec![
+            (last + 1, b"a".to_vec()),
+            (last + 2, b"b".to_vec()),
+            (last + 3, b"c".to_vec()),
+        ]
+    );
+    let past = r.budget_mut().room().unwrap() + usize::try_from(r.charged()).unwrap() + 1;
+    assert!(matches!(
+        r.propose_batch(vec![
+            (Vec::new(), vec![0; past / 2 + 1]),
+            (Vec::new(), vec![0; past / 2 + 1]),
+        ]),
+        Err(ReplicaError::Budget(_))
+    ));
+    assert_eq!(r.core().raft.log().last_index().unwrap(), last + 3);
+    assert!(matches!(
+        r.propose_batch(Vec::new()),
+        Err(ReplicaError::Refused(hyper_raft::Error::ProposalDropped(
+            hyper_raft::Dropped::Empty
+        )))
+    ));
+    assert_eq!(r.core().raft.log().last_index().unwrap(), last + 3);
+}
+
+#[test]
+fn replica_recycle_messages_settles_budget_and_trims_under_pressure() {
+    let mut r = sole(1, Bytes::new(1 << 18), |_| {});
+    r.propose(Vec::new(), vec![0x5a; 4096]).unwrap();
+    let mut out = pump(&mut r);
+    let msgs = std::mem::take(&mut out.messages);
+    r.recycle_messages(msgs);
+    assert_eq!(r.budget_mut().used(), r.charged());
+    let used_before_trim = r.charged();
+    let room = r.budget_mut().room().unwrap();
+    // Requesting a proposal near remaining room trims spares and settles cleanly.
+    r.propose(Vec::new(), vec![0x3c; room.saturating_sub(128).min(4096)])
+        .unwrap();
+    assert_eq!(r.budget_mut().used(), r.charged());
+    assert!(used_before_trim > 0);
+}

@@ -6203,3 +6203,197 @@ fn lease_read_until_and_valid_agree_across_pre_commit_singleton_and_each_round()
     assert_eq!(each.lease_until_ns(), 2_500_000);
     assert!(each.lease_valid_at(2_020_000));
 }
+
+#[test]
+fn a_batch_proposed_as_one_message_appends_all_or_none_and_goes_out_in_one_append() {
+    let mut node = leader_with(Config {
+        max_uncommitted_size: 1 << 20,
+        ..config(1)
+    });
+    for member in [2, 3] {
+        let mut append = answer(MessageType::MsgAppendResponse, member, 1, 1);
+        append.index = 1;
+        node.step(append).unwrap();
+    }
+    drain(&mut node);
+    let last = node.raft.log().last_index().unwrap();
+    node.propose_batch(vec![
+        (b"a".to_vec(), vec![1; 10]),
+        (b"b".to_vec(), vec![2; 10]),
+        (b"c".to_vec(), vec![3; 10]),
+    ])
+    .unwrap();
+    assert_eq!(node.raft.log().last_index().unwrap(), last + 3);
+    let messages = drain(&mut node);
+    type BatchEntry = (u64, Vec<u8>, Vec<u8>);
+    for member in [2, 3] {
+        let sent: Vec<Vec<BatchEntry>> = messages
+            .iter()
+            .filter(|message| {
+                message.to == member
+                    && message.msg_type == MessageType::MsgAppend
+                    && !message.entries.is_empty()
+            })
+            .map(|message| {
+                assert_eq!(message.entries.capacity(), message.entries.len());
+                message
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.index, entry.context.clone(), entry.data.clone()))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            vec![vec![
+                (last + 1, b"a".to_vec(), vec![1; 10]),
+                (last + 2, b"b".to_vec(), vec![2; 10]),
+                (last + 3, b"c".to_vec(), vec![3; 10]),
+            ]],
+            "one append to {member} carries the batch"
+        );
+    }
+    let uncommitted = node.raft.uncommitted_bytes();
+    assert_eq!(uncommitted, 30);
+    let hard = node.raft.hard_state();
+    assert_eq!(
+        node.propose_batch(vec![(vec![], vec![4; 1 << 19]), (vec![], vec![5; 1 << 19])]),
+        Err(Error::ProposalDropped(crate::Dropped::Uncommitted))
+    );
+    unchanged(&node, &hard, last + 3);
+    assert_eq!(node.raft.uncommitted_bytes(), uncommitted);
+    assert_eq!(
+        node.propose_batch(Vec::new()),
+        Err(Error::ProposalDropped(crate::Dropped::Empty))
+    );
+    unchanged(&node, &hard, last + 3);
+    assert_eq!(node.raft.uncommitted_bytes(), uncommitted);
+
+    // `limits.unstable_entries` refuses the whole batch without leaving partial entries or
+    // uncommitted byte drift.
+    let mut bounded = config(1);
+    bounded.limits.unstable_entries = 2;
+    bounded.limits.entries_per_message = 2;
+    let mut node_cap = leader_with(bounded);
+    let _ = drain(&mut node_cap);
+    let cap_last = node_cap.raft.log().last_index().unwrap();
+    let cap_uncommitted = node_cap.raft.uncommitted_bytes();
+    let cap_hard = node_cap.raft.hard_state();
+    assert!(matches!(
+        node_cap.propose_batch(vec![
+            (vec![], b"x".to_vec()),
+            (vec![], b"y".to_vec()),
+            (vec![], b"z".to_vec()),
+        ]),
+        Err(Error::Capacity(_))
+    ));
+    unchanged(&node_cap, &cap_hard, cap_last);
+    assert_eq!(node_cap.raft.uncommitted_bytes(), cap_uncommitted);
+
+    // Follower also rejects empty batch with `Dropped::Empty`.
+    let mut follower = RawNode::new(&config(2), Memory::with_voters(&[1, 2, 3])).unwrap();
+    assert_eq!(
+        follower.propose_batch(Vec::new()),
+        Err(Error::ProposalDropped(crate::Dropped::Empty))
+    );
+}
+
+#[test]
+fn recycled_messages_reuse_entry_buffers_and_held_answer_vec() {
+    let mut cfg = config(1);
+    cfg.fates = Some(crate::Fates {
+        of: vec![(1, 1), (2, 2), (3, 3)],
+        spanning: 2,
+    });
+    let mut leader = leader_with(cfg.clone());
+    for member in [2, 3] {
+        let mut append = answer(MessageType::MsgAppendResponse, member, 1, 1);
+        append.index = 1;
+        leader.step(append).unwrap();
+    }
+    let _ = drain(&mut leader);
+    leader.propose(b"ctx".to_vec(), vec![0xabu8; 256]).unwrap();
+    let mut ready = leader.ready().unwrap();
+    let msgs = ready.take_messages();
+    leader.advance_append(ready).unwrap();
+    for m in &msgs {
+        assert_eq!(m.entries.capacity(), m.entries.len());
+    }
+    let before = leader.raft.msgs.resident_bytes();
+    leader.recycle_messages(msgs);
+    assert!(leader.raft.msgs.resident_bytes() > before);
+    leader.raft.check_accounting().unwrap();
+
+    // Next proposal reuses salvaged buffers without losing exact `entries.capacity() == len()`.
+    leader.propose(b"c2".to_vec(), vec![0xcdu8; 128]).unwrap();
+    let mut ready = leader.ready().unwrap();
+    let next = ready.take_messages();
+    leader.advance_append(ready).unwrap();
+    for m in &next {
+        assert_eq!(m.entries.capacity(), m.entries.len());
+        if let Some(entry) = m.entries.first() {
+            assert!(entry.data.capacity() >= 128);
+        }
+    }
+    leader.recycle_messages(next);
+    leader.raft.trim();
+    leader.raft.check_accounting().unwrap();
+
+    // Follower held answer reuses a single spare `Vec<Message>` across answers when recycled.
+    let mut fcfg = config(2);
+    fcfg.fates = Some(crate::Fates {
+        of: vec![(1, 1), (2, 2), (3, 3)],
+        spanning: 2,
+    });
+    let mut follower = RawNode::new(&fcfg, Memory::with_voters(&[1, 2, 3])).unwrap();
+    let append1 = Message {
+        msg_type: MessageType::MsgAppend,
+        from: 1,
+        to: 2,
+        term: 1,
+        log_term: 1,
+        index: 1,
+        entries: vec![Entry {
+            entry_type: EntryType::EntryNormal,
+            term: 1,
+            index: 2,
+            data: b"p1".to_vec(),
+            ..Entry::default()
+        }],
+        ..Message::default()
+    };
+    follower.step(append1).unwrap();
+    let ready1 = follower.ready().unwrap();
+    follower.advance_append(ready1).unwrap();
+    let mut append2 = Message {
+        msg_type: MessageType::MsgAppend,
+        from: 1,
+        to: 2,
+        term: 1,
+        log_term: 1,
+        index: 2,
+        entries: vec![Entry {
+            entry_type: EntryType::EntryNormal,
+            term: 1,
+            index: 3,
+            data: b"p2".to_vec(),
+            ..Entry::default()
+        }],
+        ..Message::default()
+    };
+    follower.step(append2.clone()).unwrap();
+    let held1 = follower.messages_now();
+    assert!(!held1.is_empty());
+    let cap1 = held1.capacity();
+    follower.recycle_messages(held1);
+    assert!(follower.raft.held_commit.spare.capacity() >= cap1);
+
+    append2.index = 3;
+    if let Some(e) = append2.entries.first_mut() {
+        e.index = 4;
+    }
+    follower.step(append2).unwrap();
+    let held2 = follower.messages_now();
+    assert!(!held2.is_empty());
+    assert_eq!(held2.capacity(), cap1);
+}

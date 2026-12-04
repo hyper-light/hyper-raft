@@ -359,6 +359,8 @@ pub struct ToPersist<'a, S> {
     /// The entries to persist, replacing what storage holds from the first
     /// of them on.
     pub entries: &'a [Entry],
+    /// The fast-track proposals to persist beside the log, where the member holds them.
+    pub proposals: &'a [Entry],
 }
 
 /// What a `Ready` gave to persist, given up by the member once it is durable
@@ -567,15 +569,25 @@ impl<S: Storage> RawNode<S> {
     }
     /// The owner is done with the messages a [`Ready`] or [`LightReady`]
     /// gave: their vector, emptied, becomes the member's queue of messages
-    /// or a spare for a later one, so its room is not grown again. The
-    /// member keeps a spare for each `Ready` whose write may be out
-    /// ([`crate::Limits::readies_in_flight`]). Optional; a vector with no
-    /// more room than the spares the member keeps already, or more than
-    /// [`crate::Limits::pending_messages`] slots, is dropped.
-    pub fn recycle_messages(&mut self, emptied: Vec<Message>) {
+    /// or a spare for a later one, and any non-empty entry buffers inside
+    /// are salvaged for reuse, so steady-state replication avoids allocating.
+    pub fn recycle_messages(&mut self, mut emptied: Vec<Message>) {
         let limits = &self.raft.config.limits;
         let (most, keep) = (limits.pending_messages, limits.readies_in_flight);
-        self.raft.msgs.recycle(emptied, most, keep);
+        let max_bufs = limits
+            .entries_per_message
+            .saturating_mul(limits.members)
+            .min(limits.pending_messages.saturating_mul(2));
+        self.raft.msgs.salvage_entry_bufs(&mut emptied, max_bufs);
+        if self.raft.config.fates.is_some()
+            && self.raft.held_commit.spare.capacity() == 0
+            && emptied.capacity() > 0
+            && emptied.capacity() <= crate::raft::Outgoing::SMALLEST.min(most)
+        {
+            self.raft.held_commit.spare = emptied;
+            return;
+        }
+        self.raft.msgs.recycle(emptied, most, keep, max_bufs);
     }
     /// The owner holds what it was given to apply and takes no more until
     /// [`RawNode::resume_apply`] (core step R-6, an apply pause as etcd's
@@ -768,6 +780,34 @@ impl<S: Storage> RawNode<S> {
                 context,
                 ..Entry::default()
             });
+            raft.step(message)
+        })
+    }
+    /// Proposes an entry for each `(context, data)`, in their order, as one
+    /// message: the leader appends them all at consecutive indexes, or appends
+    /// none (`Raft::propose` refuses the message whole), and sends each
+    /// follower what follows its progress, each append held to
+    /// `Config::max_size_per_msg` and `Limits::entries_per_message`: one append
+    /// to a follower whose window holds them all. Refused `Dropped::Empty` with
+    /// none.
+    pub fn propose_batch(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
+        self.operate(|raft| {
+            if entries.is_empty() {
+                return Err(Error::ProposalDropped(crate::Dropped::Empty));
+            }
+            let mut message = proto::message(0, MessageType::MsgPropose);
+            message.from = raft.id();
+            message
+                .entries
+                .try_reserve_exact(entries.len())
+                .map_err(|_| Error::Capacity("a proposal"))?;
+            message
+                .entries
+                .extend(entries.into_iter().map(|(context, data)| Entry {
+                    data,
+                    context,
+                    ..Entry::default()
+                }));
             raft.step(message)
         })
     }
@@ -1004,7 +1044,7 @@ impl<S: Storage> RawNode<S> {
         })
     }
     fn messages(&mut self, release: bool) -> Vec<Message> {
-        if release {
+        if release && !self.raft.msgs.is_empty() {
             self.raft.msgs.take()
         } else {
             Vec::new()
@@ -1059,11 +1099,12 @@ impl<S: Storage> RawNode<S> {
     pub fn messages_now(&mut self) -> Vec<Message> {
         let mut messages = self.raft.take_held_answers();
         if self.releases_now() && !self.raft.msgs.is_empty() {
-            let queued = self.raft.msgs.take();
+            let mut queued = self.raft.msgs.take();
             if messages.is_empty() {
                 return queued;
             }
-            messages.extend(queued);
+            messages.append(&mut queued);
+            self.recycle_messages(queued);
         }
         messages
     }
@@ -1142,14 +1183,15 @@ impl<S: Storage> RawNode<S> {
     }
     /// The storage, and what the `Ready` that is taken gives to persist,
     /// where the member holds it ([`RawNode::ready_in_place`]): the snapshot
-    /// first, if there is one, then the entries, those no earlier `Ready`
-    /// gave.
+    /// first, if there is one, then the entries and proposals, those no earlier
+    /// `Ready` gave.
     pub fn to_persist(&mut self) -> ToPersist<'_, S> {
-        let log = &mut self.raft.log;
+        let raft = &mut self.raft;
         ToPersist {
-            store: &mut log.store,
-            snapshot: log.unstable.unissued_snapshot(),
-            entries: log.unstable.unissued(),
+            store: &mut raft.log.store,
+            snapshot: raft.log.unstable.unissued_snapshot(),
+            entries: raft.log.unstable.unissued(),
+            proposals: raft.held.unissued_slice(),
         }
     }
     fn ready_given(&mut self, in_place: bool) -> Result<Ready> {
@@ -1199,8 +1241,8 @@ impl<S: Storage> RawNode<S> {
         }
         if !in_place {
             crate::log::copy_entries(unstable.unissued(), &mut ready.entries)?;
+            self.raft.unissued_proposals(&mut ready.proposals)?;
         }
-        self.raft.unissued_proposals(&mut ready.proposals)?;
 
         if let Some(index) = new_snapshot {
             self.commit_since = index;
@@ -1231,10 +1273,9 @@ impl<S: Storage> RawNode<S> {
         // write it makes anyway: a release is never worth a write of its own
         // (it frees room, and a store that keeps a proposal longer is still
         // right), and a `Ready` of nothing else to persist is not waited on.
-        let persists = new_entries
-            || new_snapshot.is_some()
-            || ready.hard_state.is_some()
-            || !ready.proposals.is_empty();
+        let new_proposals = self.raft.held.has_unissued();
+        let persists =
+            new_entries || new_snapshot.is_some() || ready.hard_state.is_some() || new_proposals;
         let released_before = self.released;
         ready.released = self.release_with(persists);
         // Taken, and not emptied: what the member holds when it rests is
@@ -1242,7 +1283,7 @@ impl<S: Storage> RawNode<S> {
         ready.read_states = std::mem::take(&mut self.raft.read_states);
         ready.held = self.raft.take_held_answers();
         ready.displaced = self.raft.take_displaced();
-        if !ready.proposals.is_empty() || new_entries {
+        if new_proposals || new_entries {
             ready.must_sync = true;
         }
         // I1: a leader's messages leave at once only while the term and
@@ -1275,7 +1316,16 @@ impl<S: Storage> RawNode<S> {
     /// ([`RawNode::on_persist`]), so an owner whose write of them was refused
     /// makes it again with them (hyper-durable's `make_again`).
     pub fn issued_proposals(&self) -> impl Iterator<Item = &Entry> + '_ {
-        self.issued.iter().flat_map(|given| given.proposals.iter())
+        self.issued.iter().flat_map(|given| {
+            let copied = given.proposals.iter();
+            let in_place = given
+                .mark
+                .in_place
+                .then(|| self.raft.held.issued_for(given.mark.number))
+                .into_iter()
+                .flatten();
+            copied.chain(in_place)
+        })
     }
     /// The write of what `ready` gave to persist is issued: the member takes
     /// operations again, and the next `Ready` gives only what this one did
@@ -1367,7 +1417,9 @@ impl<S: Storage> RawNode<S> {
             in_place: taken.in_place,
         };
         unstable.issue();
-        self.raft.held.issue();
+        self.raft
+            .held
+            .issue_at(if taken.in_place { taken.number } else { 0 });
         Ok(mark)
     }
     /// The writes of every `Ready` through `number` are durable, in the
@@ -1448,7 +1500,11 @@ impl<S: Storage> RawNode<S> {
             .issued
             .pop_front_if(|given| given.mark.number <= number)
         {
-            self.persisted(&given.proposals, given.stable)?;
+            if given.mark.in_place {
+                self.persisted_in_place(given.mark.number, given.stable)?;
+            } else {
+                self.persisted(&given.proposals, given.stable)?;
+            }
         }
         // What storage holds now may hold what the member lost.
         self.raft.settle_lost()?;
@@ -1473,6 +1529,16 @@ impl<S: Storage> RawNode<S> {
             self.raft.on_persist_entries(index, term)?;
         }
         self.raft.on_persist_proposals(proposals)
+    }
+    #[inline]
+    fn persisted_in_place(&mut self, number: u64, stable: Stable) -> Result<()> {
+        if let Some(index) = stable.snapshot {
+            self.raft.on_persist_snapshot(index)?;
+        }
+        if let Some((index, term)) = stable.entries {
+            self.raft.on_persist_entries(index, term)?;
+        }
+        self.raft.on_persist_proposals_for(number)
     }
     /// What a notice releases leaves now: a member that does not lead
     /// states no commit beyond what is durable (`state_durable_commit`).
@@ -1561,20 +1627,24 @@ impl<S: Storage> RawNode<S> {
             log.take_stable_to(index, term, into)?;
         }
         log.unstable.issue();
-        self.raft.held.issue();
+        self.raft
+            .held
+            .issue_at(if taken.in_place { taken.number } else { 0 });
         if let Some(keep) = keep
             && (kept.snapshot.is_some() || !kept.entries.is_empty())
         {
             keep(&mut self.raft.log.store, kept);
         }
         self.raft.settle_priority();
-        self.persisted(
-            &ready.proposals,
-            Stable {
-                snapshot,
-                entries: last,
-            },
-        )?;
+        let stable = Stable {
+            snapshot,
+            entries: last,
+        };
+        if taken.in_place {
+            self.persisted_in_place(taken.number, stable)?;
+        } else {
+            self.persisted(&ready.proposals, stable)?;
+        }
         self.raft.settle_lost()?;
         self.raft.settle_priority();
         // A candidate's vote for itself counts once it is durable, after what

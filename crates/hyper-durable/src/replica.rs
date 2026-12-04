@@ -1353,6 +1353,42 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         })
     }
 
+    /// Proposes an entry for each `(context, data)`, in their order, as one message
+    /// (`RawNode::propose_batch`): the leader appends them all at consecutive indexes and flushes
+    /// them in one write, or appends none, and sends each follower appends held to the core's page
+    /// and entries per message, one where the follower's window holds them all. Their bytes are
+    /// reserved together, moved into the log, not copied.
+    pub fn propose_batch(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), ReplicaError> {
+        self.guarded(|r| {
+            r.takes()?;
+            if entries.is_empty() {
+                return Err(ReplicaError::Refused(hyper_raft::Error::ProposalDropped(
+                    hyper_raft::Dropped::Empty,
+                )));
+            }
+            let total = entries.iter().fold(0usize, |total, (context, data)| {
+                total
+                    .saturating_add(context.len())
+                    .saturating_add(data.len())
+            });
+            r.reserve(bytes(total))?;
+            let proposed = r.node.propose_batch(entries);
+            let outcome = r.heard(proposed);
+            r.settle();
+            outcome
+        })
+    }
+
+    /// The owner is done with the messages [`Output::messages`] gave: their vector and its
+    /// entries' byte buffers go back to the core as spares (`RawNode::recycle_messages`), and the
+    /// memory budget is settled to match.
+    pub fn recycle_messages(&mut self, messages: Vec<Message>) {
+        if self.fenced.is_none() {
+            self.node.recycle_messages(messages);
+            self.settle();
+        }
+    }
+
     /// Proposes by the fast track (`hyper_raft::fast`); the index proposed for.
     pub fn propose_fast(&mut self, context: Vec<u8>, data: Vec<u8>) -> Result<u64, ReplicaError> {
         self.guarded(|r| {
@@ -2297,7 +2333,8 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
                 || persist
                     .snapshot
                     .is_some_and(|s| !proto::snapshot_is_empty(s))
-        } || !ready.proposals().is_empty();
+                || !persist.proposals.is_empty()
+        };
         let (hard, vote) = self.hard_of(ready.hard_state(), carries)?;
         let installs = self
             .node
@@ -2437,7 +2474,7 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             start,
             entries: entries_of(persist.entries, start),
             hard_state: hard,
-            proposals: ready.proposals(),
+            proposals: persist.proposals,
             released: ready.released(),
         };
         if write.is_empty() {

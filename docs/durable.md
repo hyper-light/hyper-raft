@@ -914,21 +914,38 @@ the flushes an append costs"). Three ways out were weighed (2026-10-07):
   frame comes only after the answer it waits for: it would wait on a timer, adding latency, and save
   no write.
 - **The confirmation as one durable write** keeps the rule (it is still written after the frame's
-  flush returned) and costs less: on Linux, a direct file's confirmation goes with `RWF_DSYNC`
-  (`BlockFile::write_durable_at`), which the block layer issues as a FUA write where the device
-  advertises FUA and the write is an overwrite, so the device's whole cache is not flushed for one
-  record. `LogStats::durable_writes` counts them, `flushes` the rest; where the device has no FUA the
-  kernel flushes in its place. macOS has no such write (`F_BARRIERFSYNC` orders and does not
-  persist), so a confirmation there stays a full flush. This is what hyper-log does, with one
-  measure: a FUA write is not cheaper than a flush on every drive. On a consumer NVMe drive (a
-  Samsung 9100 PRO, fio on a btrfs file written in place) a 4 KiB `O_DSYNC` write took 4.3 ms at the
-  median and a 4 KiB write and `fdatasync` 2.9 ms, so each confirmation made durable on its own cost
-  a frame 1.4 ms more than one written and flushed. The device makes each confirmation the cheaper
-  of the two ways it has measured on its file (`Device::confirm`): the durable write first, as it was
-  the only way; the write and flush judged by its own mean once taken, by the frames' record write
-  and flush before; each mean of every sample since the log opened, so no constant weighs them, and
-  a way not taken keeps its mean until the other's passes it. `LogStats::flushed_confirmations`
-  counts the confirmations written and flushed by that choice.
+  flush returned) and costs less: on Linux, a confirmation goes with `pwritev2(..., RWF_DSYNC)`
+  (`BlockFile::write_durable_at`) across both direct and buffered files, latching off on runtime
+  `EOPNOTSUPP`, `EINVAL`, or `ENOSYS` fallback; on a direct file this goes as a FUA write where
+  the device advertises FUA and the write is an overwrite, so the device's whole cache is not
+  flushed for one record. On Windows, `DeviceFile::open` opens a paired
+  `FILE_FLAG_WRITE_THROUGH` handle (`ReOpenFile`) for `write_durable_at`. `LogStats::durable_writes`
+  counts durable writes that succeeded on their own, `durable_fallbacks` (together with `flushes`)
+  counts falls back to a write and `sync_data()`, and `flushes` counts the rest; where a Linux
+  device has no FUA the kernel flushes inside `RWF_DSYNC` invisibly. A FUA write is not cheaper
+  than a flush on every drive: on a consumer NVMe drive (a Samsung 9100 PRO, fio on a btrfs file
+  written in place) a 4 KiB `O_DSYNC` write took 4.3 ms at the median and a 4 KiB write and
+  `fdatasync` 2.9 ms, so each confirmation made durable on its own cost a frame 1.4 ms more than one
+  written and flushed. The device makes each confirmation the cheaper of the two ways it has measured
+  on its file (`Device::confirm`): the durable write first, as it was the only way; the write and
+  flush judged by its own mean once taken, by the frames' record write and flush before; each mean of
+  every sample since the log opened, so no constant weighs them, and a way not taken keeps its mean
+  until the other's passes it. `LogStats::flushed_confirmations` counts the confirmations written and
+  flushed by that choice.
+- **Barriered solo confirmation** closes the closed loop on one flush where the file supports
+  write-ordering barriers (`BlockFile::barrier_data`): on macOS regular files this issues
+  `fcntl(F_BARRIERFSYNC)` (latching `Barrier::Unsupported` on `ENOTSUP`, `EOPNOTSUPP`, or `EINVAL`),
+  and barrier-capable simulated media (`SimFile::with_barriers(true)`) model the same ordering
+  contract. After writing a solo frame and its persist record (`!more` after checking
+  `Device::follows`), `Device::frame_barriered` issues `barrier_data()`, writes the frame's
+  confirmation immediately without flushing first, and executes one `BlockFile::sync_data()`.
+  Unlike the unbarriered single flush rejected above, the barrier forbids the drive or kernel from
+  making the post-barrier confirmation durable ahead of the pre-barrier frame and persist record, and
+  `Device` defers publishing `Completion::Frame` and answering all durable callers (`before` and
+  `these`) strictly until that single `sync_data()` succeeds. On crash, either `confirm` never
+  reached stable media (an unacknowledged torn tail, not marked uncertain) or `confirm` is durable
+  and guarantees the pre-barrier frame reached the medium ahead of it. `LogStats::barrier_confirmations`
+  counts these barriered solo frames (each also counting once in `flushes`).
 
 A frame not confirmed is the torn tail when it does not read, and an unacknowledged suffix when it
 does; neither is restored or marked. A frame whose flush failed, but every sector of which reached the
@@ -1359,12 +1376,15 @@ and allocates no more on that project's workload.
 |---|---|
 | `frames`, `updates` | Frames written and flushed, and the updates they carried. |
 | `bytes` | Bytes written: frames, persist records and confirmations, each padded to the file's alignment. |
-| `flushes` | Flushes made: each frame's, and each confirmation's written on its own. |
+| `flushes` | Flushes made: each unbarriered frame's, each barriered solo frame's shared frame+confirm flush, and each unbarriered confirmation written and flushed on its own. |
 | `flush` | A histogram of each flush's `sync_data`, the platform's full flush (`fdatasync`, `F_FULLFSYNC`, `FlushFileBuffers`). |
 | `write` | A histogram of each frame's writes, the frame and its persist record. |
 | `commit_wait` | A histogram of each update's wait, from its submission to the end of the flush that let it be answered: the next frame's, whose record confirms its frame, or its frame's own confirmation's. |
 | `flushing_since` | When the frame or confirmation the device holds went to it, while one does. |
+| `durable_writes` | Confirmations made durable on their own without a cache flush (`pwritev2` `RWF_DSYNC` on Linux; paired `FILE_FLAG_WRITE_THROUGH` handle on Windows). |
+| `durable_fallbacks` | Durable confirmation writes that fell back to a write and `sync_data()` flush (unsupported OS/file handle, or runtime `EOPNOTSUPP`, `EINVAL`, or `ENOSYS`); each also counts in `flushes`. |
 | `flushed_confirmations` | Confirmations written and flushed where the file could have written them durable on their own, the device having measured the write and flush cheaper (§6.2); each also counts in `flushes`. |
+| `barrier_confirmations` | Solo frames whose confirmation was ordered behind the frame and its persist record via `BlockFile::barrier_data` (`fcntl(F_BARRIERFSYNC)` on macOS regular files; barrier-capable `SimFile`) and made durable together under one `BlockFile::sync_data()` (§6.2); each counts once in `flushes`. |
 | `sweeps`, `swept_bytes` | Sweeps laid (frames that copied the tail segment's live entries ahead of their updates, the log having fewer than two segments free), and the bytes of the records they relocated: what the log wrote a second time, its write amplification's own part. |
 | `zeroed_bytes` | Bytes of zeros written over the slots the file grew by, ahead of their first frames while the device idled (§6.3); each also counts in `bytes`. What growing the log wrote that no record holds: on its way to the size its retention holds, as much of each slot as idle time allowed; nothing once it is there. |
 | `fills`, `fill_pieces`, `fill_failures` | Slots filled ahead whole and flushed, the pieces they were written in (each no larger than the frame before it), and fills whose write or flush failed (the slot then written by its frames, nothing fenced). |

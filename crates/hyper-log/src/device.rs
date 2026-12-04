@@ -734,12 +734,14 @@ impl<F: BlockFile> Device<F> {
         let Some(batcher) = self.aio.as_mut() else {
             return self.frame_block(f, answers, lines);
         };
-        let (outcome, started, ended) = submit_and_flush_aio(batcher, &mut f);
-        let took_ns = stats::nanos(started, ended);
+        let (outcome, times) = submit_and_flush_aio(batcher, &mut f);
+        let took_ns = stats::nanos(times.started, times.ended);
+        let write_ns = stats::nanos(times.started, times.written.unwrap_or(times.ended));
+        let flush_ns = times.written.map(|w| stats::nanos(w, times.ended));
         let mut timing = Timing {
             took_ns,
-            write_ns: took_ns,
-            flush_ns: None,
+            write_ns,
+            flush_ns,
             bytes: 0,
             flushed_at: None,
             durable_write: false,
@@ -753,10 +755,15 @@ impl<F: BlockFile> Device<F> {
             Err(e) => return failed_frame(f, Err(e), timing),
         };
         timing.bytes = bytes;
-        timing.flush_ns = Some(took_ns);
-        timing.flushed_at = Some(ended);
-        self.costs.flush.add(took_ns);
-        self.costs.record.add(0);
+        timing.flushed_at = Some(times.ended);
+        if let Some(flush_ns) = flush_ns {
+            self.costs.flush.add(flush_ns);
+        }
+        if self.costs.record.get().is_none() {
+            // The frame body and persist record ran in parallel in `write_ns`; seed `0` once so
+            // `flushing_is_cheaper` compares pure `flush_ns` without charging payload bytes.
+            self.costs.record.add(0);
+        }
         let confirming = !(f.more || self.follows(f.sequence));
         answers.append(&mut f.before);
         if !confirming {
@@ -1391,22 +1398,31 @@ fn restore_frame_buffers(back: &mut hyper_block::aio::Transfers, f: &mut Frame) 
 }
 
 #[cfg(target_os = "linux")]
+struct AioTimes {
+    started: std::time::Instant,
+    written: Option<std::time::Instant>,
+    ended: std::time::Instant,
+}
+
+#[cfg(target_os = "linux")]
 fn reap_aio_batch(
     aio: &mut hyper_block::aio::AioFile,
     seq: u64,
     slot: &mut hyper_block::aio::Transfers,
     f: &mut Frame,
-) -> Result<(), LogError> {
+) -> (Result<(), LogError>, Option<std::time::Instant>) {
     loop {
-        match aio.answer() {
-            Ok((done, Ok(mut back))) if done == seq => {
+        match aio.answer_timed() {
+            Ok((done, Ok(mut back), written)) if done == seq => {
                 restore_frame_buffers(&mut back, f);
                 *slot = back;
-                return Ok(());
+                return (Ok(()), written);
             }
-            Ok((done, Err(err))) if done == seq => return Err(LogError::from(err)),
+            Ok((done, Err(err), written)) if done == seq => {
+                return (Err(LogError::from(err)), written);
+            }
             Ok(_) => {}
-            Err(err) => return Err(LogError::from(err)),
+            Err(err) => return (Err(LogError::from(err)), None),
         }
     }
 }
@@ -1415,15 +1431,20 @@ fn reap_aio_batch(
 fn submit_and_flush_aio(
     batcher: &mut AioBatch,
     f: &mut Frame,
-) -> (
-    Result<u64, LogError>,
-    std::time::Instant,
-    std::time::Instant,
-) {
+) -> (Result<u64, LogError>, AioTimes) {
     let started = stats::now();
     let bytes = match (pad_in_place(&mut f.frame), pad_in_place(&mut f.record)) {
         (Ok(a), Ok(b)) => a.saturating_add(b),
-        (Err(e), _) | (_, Err(e)) => return (Err(e), started, stats::now()),
+        (Err(e), _) | (_, Err(e)) => {
+            return (
+                Err(e),
+                AioTimes {
+                    started,
+                    written: None,
+                    ended: stats::now(),
+                },
+            );
+        }
     };
     let mut transfers = std::mem::take(&mut batcher.transfers);
     transfers.clear();
@@ -1437,14 +1458,26 @@ fn submit_and_flush_aio(
         Err((err, mut back)) => {
             restore_frame_buffers(&mut back, f);
             batcher.transfers = back;
-            return (Err(LogError::from(err)), started, stats::now());
+            return (
+                Err(LogError::from(err)),
+                AioTimes {
+                    started,
+                    written: None,
+                    ended: stats::now(),
+                },
+            );
         }
     };
-    let outcome = reap_aio_batch(&mut batcher.aio, seq, &mut batcher.transfers, f);
+    let (outcome, written) = reap_aio_batch(&mut batcher.aio, seq, &mut batcher.transfers, f);
     let ended = stats::now();
+    let times = AioTimes {
+        started,
+        written,
+        ended,
+    };
     match outcome {
-        Ok(()) => (Ok(bytes), started, ended),
-        Err(e) => (Err(e), started, ended),
+        Ok(()) => (Ok(bytes), times),
+        Err(e) => (Err(e), times),
     }
 }
 

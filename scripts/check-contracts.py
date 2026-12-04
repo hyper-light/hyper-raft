@@ -137,9 +137,9 @@ UNSAFE_ALLOWED = {
         "GetSecurityInfo, GetAclInformation, GetAce, EqualSid, IsWellKnownSid and LocalFree through "
         "windows-sys (a key file's DACL, checked owner-only)",
     "crates/hyper-block/src/aio/linux.rs":
-        "io_setup(2), io_submit(2), io_getevents(2) and io_destroy(2) through libc::syscall, with <linux/aio_abi.h>'s iocb and io_event records (native AIO reads of a direct file)",
+        "io_setup(2), io_submit(2), io_getevents(2) and io_destroy(2) through libc::syscall, with <linux/aio_abi.h>'s iocb and io_event records (native AIO reads, writes and flushes of a direct file)",
     "crates/hyper-block/src/node/macos.rs":
-        "the disk ioctls of <sys/disk.h> (a device node's capacity and cache flush)",
+        "the disk ioctls of <sys/disk.h> (a device node's capacity and cache flush) and fcntl(F_BARRIERFSYNC) (regular-file write-order barrier)",
     "crates/hyper-raft-e2e/src/fault_windows.rs":
         "AddVectoredExceptionHandler and the EXCEPTION_POINTERS it is called with, the CONTEXT "
         "union's registers, VirtualQuery before code bytes are read, GetCurrentThreadStackLimits "
@@ -152,8 +152,9 @@ UNSAFE_ALLOWED = {
         "FILE_SEGMENT_ELEMENT array and OVERLAPPED block, GetOverlappedResult, and GetSystemInfo's "
         "page size, through windows-sys (a segment written whole on Windows)",
     "crates/hyper-block/src/node/windows.rs":
-        "IOCTL_DISK_GET_LENGTH_INFO (a device's capacity) and GetFileInformationByHandleEx's "
-        "FileStorageInfo (the sector sizes of a file's volume)",
+        "IOCTL_DISK_GET_LENGTH_INFO (a device's capacity), GetFileInformationByHandleEx's "
+        "FileStorageInfo (the sector sizes of a file's volume), and ReOpenFile with "
+        "File::from_raw_handle (paired FILE_FLAG_WRITE_THROUGH handle for durable writes)",
     "crates/hyper-block/src/threads/macos.rs":
         "proc_pidinfo and sysctlbyname (the process's threads and the workqueue's thread ceiling); "
         "pthread_mach_thread_np and thread_info (a test's account of a thread's CPU time)",

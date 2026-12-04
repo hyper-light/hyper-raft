@@ -911,7 +911,7 @@ pub(crate) fn validate_in_frame<F>(
     new_groups: usize,
 ) -> Result<Admitted, LogError> {
     let group = s.group;
-    if let Some(early) = validate_special(state, s, overlay)? {
+    if let Some(early) = validate_special(state, config, s, overlay, new_groups)? {
         return Ok(early);
     }
     let (new, current, mut next) = initial_overlay(state, config, group, overlay, new_groups)?;
@@ -932,8 +932,10 @@ pub(crate) fn validate_in_frame<F>(
 
 fn validate_special<F>(
     state: &State,
+    config: &Config,
     s: &Submission<F>,
     overlay: Option<&GroupOverlay>,
+    new_groups: usize,
 ) -> Result<Option<Admitted>, LogError> {
     let (group, update) = (s.group, &s.update);
     let invalid = |reason| LogError::Invalid { group, reason };
@@ -941,7 +943,7 @@ fn validate_special<F>(
         if *update != Update::default() {
             return Err(invalid("a damage mark carries nothing else"));
         }
-        return Ok(Some(barrier_or_accept(overlay.is_some())));
+        return Ok(Some(barrier_or_accept(overlay.is_some(), false)));
     }
     // A damaged group takes nothing but its removal, which is how its replica leaves the
     // device to be rebuilt from its peers.
@@ -951,10 +953,7 @@ fn validate_special<F>(
         ));
     }
     if update.remove {
-        if !remove_alone(update) {
-            return Err(invalid("a removal carries nothing else"));
-        }
-        return Ok(Some(barrier_or_accept(overlay.is_some())));
+        return validate_remove(state, config, s, overlay, new_groups).map(Some);
     }
     if overlay.is_some() && s.marks.uncertain.is_some() {
         return Ok(Some(Admitted::HoldForNextFrame));
@@ -962,12 +961,38 @@ fn validate_special<F>(
     Ok(None)
 }
 
-fn barrier_or_accept(has_prior: bool) -> Admitted {
+fn validate_remove<F>(
+    state: &State,
+    config: &Config,
+    s: &Submission<F>,
+    overlay: Option<&GroupOverlay>,
+    new_groups: usize,
+) -> Result<Admitted, LogError> {
+    let group = s.group;
+    if !remove_alone(&s.update) {
+        return Err(LogError::Invalid {
+            group,
+            reason: "a removal carries nothing else",
+        });
+    }
+    let known = state.groups.contains_key(&group) || state.damaged.contains_key(&group);
+    if overlay.is_none() && !known {
+        // An unknown group's removal still emits a `format::Persisted` row into this frame's
+        // persist record, whose slot is bounded by `config.max_groups`.
+        let held = state.groups.len().saturating_add(state.damaged.len());
+        if held.saturating_add(new_groups) >= config.max_groups {
+            return Err(LogError::TooManyGroups(config.max_groups));
+        }
+    }
+    Ok(barrier_or_accept(overlay.is_some(), !known))
+}
+
+fn barrier_or_accept(has_prior: bool, new: bool) -> Admitted {
     if has_prior {
         Admitted::HoldForNextFrame
     } else {
         Admitted::Accept {
-            new: false,
+            new,
             next: GroupOverlay::blocked_empty(),
         }
     }

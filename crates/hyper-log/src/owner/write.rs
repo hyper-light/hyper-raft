@@ -1511,7 +1511,7 @@ fn merge_persisted(prev: &mut format::Persisted, curr: format::Persisted) {
 }
 
 fn merge_written(prev: format::Written, curr: format::Written) -> format::Written {
-    if prev.count == 0 && curr.first <= prev.first {
+    if prev.count == 0 {
         return curr;
     }
     format::Written {

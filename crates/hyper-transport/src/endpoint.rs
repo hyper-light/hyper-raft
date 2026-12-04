@@ -89,6 +89,10 @@ pub struct Limits {
     pub lanes_per_peer: u32,
     /// The frames a lane queues: the core's window (T37).
     pub lane_window: usize,
+    /// The frames a lossless lane ([`crate::Classes::lossless`]) queues past what QUIC took;
+    /// defaults to `1` in test harnesses so a sender pauses behind QUIC flow control, and must
+    /// lie in `1..=lane_window`.
+    pub lossless_lane_window: usize,
     /// The longest head a message may carry.
     pub max_head: u32,
     /// The most a connection's receive window may grow to: the peer's share of the node's
@@ -216,10 +220,14 @@ impl Limits {
             || self.exchanges == 0
             || self.lanes_per_peer == 0
             || self.lane_window == 0
+            || self.lossless_lane_window == 0
             || self.max_responses == 0
             || self.serve_period.is_zero()
             || self.idle_timeout.is_zero();
-        if zero || self.window_ceiling < initial_window(MIN_DATAGRAM) {
+        if zero
+            || self.lossless_lane_window > self.lane_window
+            || self.window_ceiling < initial_window(MIN_DATAGRAM)
+        {
             return Err(Refusal::Configuration);
         }
         Ok(())
@@ -391,6 +399,12 @@ const EXCHANGE_EVENTS: usize = 4;
 /// A message's incoming states, each of which a step leaves or stops at: the bound on the steps
 /// one read takes.
 const IN_STATES: usize = 6;
+/// The largest frame (prefix plus payload) staged onto a stack buffer in [`Core::write_idle`] so
+/// small frames issue a single `SendStream::write` instead of two. Derived from
+/// [`crate::credit::STREAM_BYTES_PER_PACKET`] (`1_134` bytes per RFC 9000 §14 minimum 1,200-byte
+/// QUIC datagram): `1_024` bytes (1 KiB) fits inside one packet's stream budget while keeping the
+/// stack frame small.
+const SMALL_FRAME_STACK_BYTES: usize = 1_024;
 
 /// What the owner asks with, for [`Core::open`].
 struct Ask<'a, K> {
@@ -4707,6 +4721,101 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
         }
     }
 
+    fn lane_limit(&self, class: C::Class) -> usize {
+        if C::lossless(class) {
+            self.limits.lossless_lane_window
+        } else {
+            self.limits.lane_window
+        }
+    }
+
+    fn lane_has_room(queue_len: usize, limit: usize) -> bool {
+        queue_len < limit
+    }
+
+    fn check_lane_slot(
+        &self,
+        conn: &mut Conn<C::Role>,
+        lane: crate::LaneId,
+        limit: usize,
+    ) -> Result<Option<usize>, Refusal> {
+        let Some(at) = conn.lanes_out.iter().position(|out| out.lane == lane) else {
+            let bound = usize::try_from(self.limits.lanes_per_peer).unwrap_or(usize::MAX);
+            if conn.lanes_out.len() >= bound {
+                return Err(Refusal::Lanes);
+            }
+            return Ok(None);
+        };
+        if let Some(out) = conn.lanes_out.get_mut(at)
+            && !Self::lane_has_room(out.queue.len(), limit)
+        {
+            out.refused_limit = Some(out.refused_limit.map_or(limit, |prev| prev.min(limit)));
+            return Err(Refusal::LaneFull);
+        }
+        Ok(Some(at))
+    }
+
+    fn encode_lane_prefix(
+        kind: u16,
+        embedded: Option<crate::Embedded>,
+        frame: &[u8],
+    ) -> Result<[u8; PREFIX_BYTES], Refusal> {
+        // A frame of its own checksum is covered by the prefix only before it: its owner summed
+        // the rest, and its receiver verifies that sum.
+        match embedded {
+            Some(embedded) => {
+                Prefix::encode_covering(kind, frame.len(), embedded.head(frame)?, None)
+            }
+            None => Prefix::encode(kind, frame, None),
+        }
+    }
+
+    fn drop_half_written_lane(&mut self, conn: &mut Conn<C::Role>, at: usize, err: Refusal) {
+        if let Some(stream) = conn.lanes_out.get(at).and_then(|out| out.stream) {
+            let _ = conn
+                .quic
+                .send_stream(stream)
+                .reset(VarInt::from_u32(err.code()));
+        }
+        if at < conn.lanes_out.len() {
+            let mut lane = conn.lanes_out.remove(at);
+            for (_, queued) in lane.queue.drain(..) {
+                self.budget.release(queued);
+            }
+        }
+    }
+
+    fn queue_lane_tail(
+        &mut self,
+        conn: &mut Conn<C::Role>,
+        (at, rank): (usize, u8),
+        grant: Reservation,
+        (prefix, frame): (&[u8; PREFIX_BYTES], &[u8]),
+        (taken, total): (usize, usize),
+    ) -> Result<(), Refusal> {
+        let needed = total.saturating_sub(taken);
+        let mut bytes = match self.budget.materialize_buffer(grant, needed) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if taken > 0 {
+                    self.drop_half_written_lane(conn, at, err);
+                }
+                return Err(err);
+            }
+        };
+        bytes.fill(prefix.get(taken..).unwrap_or(&[]));
+        bytes.fill(
+            frame
+                .get(taken.saturating_sub(PREFIX_BYTES)..)
+                .unwrap_or(&[]),
+        );
+        if let Some(out) = conn.lanes_out.get_mut(at) {
+            out.queue.push_back((rank, bytes));
+        }
+        self.flush_lane(conn, at);
+        Ok(())
+    }
+
     fn send_frame(
         &mut self,
         conn: &mut Conn<C::Role>,
@@ -4717,75 +4826,50 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
         if conn.peer.is_none() || conn.lost {
             return Err(Refusal::NotConnected);
         }
-        let at = match conn.lanes_out.iter().position(|out| out.lane == lane) {
+        // A lossless class's lane holds `Limits::lossless_lane_window` frames beyond what QUIC
+        // took, while a lossy class's holds `Limits::lane_window` (the core's, T37). QUIC's
+        // stream holds what the peer's credit lets it, as a socket's send buffer does, so a sender
+        // past what its path carries waits at the sender rather than queueing megabytes behind
+        // QUIC.
+        let limit = self.lane_limit(class);
+        let existing = self.check_lane_slot(conn, lane, limit)?;
+        let prefix = Self::encode_lane_prefix(kind, embedded, frame)?;
+        let total = PREFIX_BYTES
+            .checked_add(frame.len())
+            .ok_or(Refusal::FrameBound)?;
+        // Acquire the accounting grant BEFORE write_idle so over-budget calls return
+        // Refusal::Budget without touching QUIC's SendStream.
+        let grant = self
+            .budget
+            .reserve_grant(length(total), Lane::Class(class))?;
+        let at = match existing {
             Some(at) => at,
             None => {
-                let bound = usize::try_from(self.limits.lanes_per_peer).unwrap_or(usize::MAX);
-                if conn.lanes_out.len() >= bound {
-                    return Err(Refusal::Lanes);
-                }
-                conn.lanes_out
-                    .push(LaneOut::new(lane, self.limits.lane_window));
+                conn.lanes_out.push(LaneOut::new(lane, limit));
                 conn.lanes_out.len().saturating_sub(1)
             }
         };
-        // A lossless class's lane holds one frame beyond what QUIC took. QUIC's stream holds what
-        // the peer's credit lets it, as a socket's send buffer does, whose writer waits once it is
-        // full: a frame left waiting says the peer, the connection's credit or the class's share
-        // takes no more, and the sender is held, not its queue grown. The lane held a congestion
-        // window of bytes, as Linux's TCP Small Queues bound what waits below a socket (Dumazet,
-        // 2012), but a loss-based law's window on a path that loses nothing grows without end:
-        // CUBIC's on loopback reached 1.55 GB, and a bus publisher the node held queued 470 ms of
-        // messages in its own lane. A window of frames of the class's bound (the core's, T37) is
-        // otherwise megabytes deep.
-        let full = conn.lanes_out.get(at).is_none_or(|out| {
-            out.queue.len() >= self.limits.lane_window
-                || (C::lossless(class) && !out.queue.is_empty())
-        });
-        if full {
-            // Said once the lane has room again (`flush_frames`).
-            if let Some(out) = conn.lanes_out.get_mut(at) {
-                out.refused = true;
-            }
-            return Err(Refusal::LaneFull);
+        if let Some(out) = conn.lanes_out.get_mut(at)
+            && out.refused_limit.is_some_and(|prev| limit <= prev)
+        {
+            out.refused_limit = None;
         }
-        // A frame of its own checksum is covered by the prefix only before it: its owner summed
-        // the rest, and its receiver verifies that sum.
-        let prefix = match embedded {
-            Some(embedded) => {
-                Prefix::encode_covering(kind, frame.len(), embedded.head(frame)?, None)?
-            }
-            None => Prefix::encode(kind, frame, None)?,
-        };
-        let mut bytes = self.budget.reserve(
-            length(PREFIX_BYTES).saturating_add(length(frame.len())),
-            Lane::Class(class),
-        )?;
         // A connection carrying frames is in use as one carrying exchanges is.
         if let Some((peer, _)) = conn.peer {
             self.admission.carried(peer, conn.key, self.now);
         }
         // An idle lane writes the frame straight into its stream: what QUIC takes is copied once,
-        // from the caller's bytes, and only what it leaves is copied into the frame's buffer to
-        // wait in the lane, behind nothing. The buffer was reserved first, so a stream that takes
-        // part of the frame always leaves room for the rest; one that takes it all gives it back.
-        let taken = self.write_idle(conn, at, C::rank(class), &prefix, frame);
-        if taken >= PREFIX_BYTES.saturating_add(frame.len()) {
-            self.budget.release(bytes);
+        // from the caller's bytes, and only when taken < total is a buffer materialized for the
+        // remaining tail. One that takes all of it releases the accounting grant without touching
+        // any buffer pool.
+        let rank = C::rank(class);
+        let taken = self.write_idle(conn, at, rank, &prefix, frame);
+        if taken >= total {
+            self.budget.release_grant(grant);
             self.stats.frames_direct = self.stats.frames_direct.saturating_add(1);
             return Ok(());
         }
-        bytes.fill(prefix.get(taken..).unwrap_or(&[]));
-        bytes.fill(
-            frame
-                .get(taken.saturating_sub(PREFIX_BYTES)..)
-                .unwrap_or(&[]),
-        );
-        if let Some(out) = conn.lanes_out.get_mut(at) {
-            out.queue.push_back((C::rank(class), bytes));
-        }
-        self.flush_lane(conn, at);
-        Ok(())
+        self.queue_lane_tail(conn, (at, rank), grant, (&prefix, frame), (taken, total))
     }
 
     /// Writes `prefix` and then `frame` to lane `at`'s stream while the lane holds no frame and its
@@ -4806,10 +4890,18 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
             return 0;
         };
         let allowed = self.allowed(conn, rank);
+        if allowed == 0 {
+            return 0;
+        }
         let _ = conn
             .quic
             .send_stream(stream)
             .set_priority(priority::<C>(rank));
+        if let Some(total) = prefix.len().checked_add(frame.len())
+            && total <= SMALL_FRAME_STACK_BYTES
+        {
+            return write_idle_coalesced(&mut conn.quic, stream, prefix, frame, total, allowed);
+        }
         let Pushed::Took(head) = push(&mut conn.quic, stream, prefix, allowed) else {
             return 0;
         };
@@ -4902,23 +4994,33 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
             if let Some((_, frame)) = out.queue.pop_front() {
                 self.budget.release(frame);
             }
-            // A lane that refused a frame has room again: its owner is told, once.
-            if out.refused
-                && !out.room_waiting
-                && out.queue.len() < self.limits.lane_window
-                && let Some(peer) = peer
-            {
-                out.refused = false;
-                out.room_waiting = true;
-                self.events.push_back(Waiting {
-                    event: Event::LaneRoom {
-                        peer,
-                        epoch,
-                        lane: out.lane,
-                    },
-                    lane: Some((key, serial, stream)),
-                });
-            }
+            // A lane that refused a frame has room again under the exact same room predicate: its
+            // owner is told, once.
+            self.maybe_emit_lane_room(out, peer, (epoch, key, serial, stream));
+        }
+    }
+
+    fn maybe_emit_lane_room(
+        &mut self,
+        out: &mut LaneOut,
+        peer: Option<PeerId>,
+        (epoch, key, serial, stream): (Epoch, usize, u64, StreamId),
+    ) {
+        if let Some(limit) = out.refused_limit
+            && !out.room_waiting
+            && Self::lane_has_room(out.queue.len(), limit)
+            && let Some(peer) = peer
+        {
+            out.refused_limit = None;
+            out.room_waiting = true;
+            self.events.push_back(Waiting {
+                event: Event::LaneRoom {
+                    peer,
+                    epoch,
+                    lane: out.lane,
+                },
+                lane: Some((key, serial, stream)),
+            });
         }
     }
 
@@ -5409,6 +5511,29 @@ fn finish(conn: &mut Conn<impl Sized>, stream: StreamId) -> Result<(), (Refusal,
         .send_stream(stream)
         .finish()
         .map_err(|_| (Refusal::Closed, false))
+}
+
+/// Coalesces a small `prefix || frame` onto a stack buffer so `write_idle` issues a single
+/// `SendStream::write` call instead of two.
+fn write_idle_coalesced(
+    quic: &mut Connection,
+    stream: StreamId,
+    prefix: &[u8],
+    frame: &[u8],
+    total: usize,
+    allowed: u64,
+) -> usize {
+    let mut staged = [0u8; SMALL_FRAME_STACK_BYTES];
+    if let Some(dst) = staged.get_mut(..prefix.len()) {
+        dst.copy_from_slice(prefix);
+    }
+    if let Some(dst) = staged.get_mut(prefix.len()..total) {
+        dst.copy_from_slice(frame);
+    }
+    match push(quic, stream, staged.get(..total).unwrap_or(&[]), allowed) {
+        Pushed::Took(took) => took,
+        Pushed::Stopped(_) | Pushed::Closed => 0,
+    }
 }
 
 /// The connection credit a class of `rank` may spend now: what QUIC would take, less the reserve

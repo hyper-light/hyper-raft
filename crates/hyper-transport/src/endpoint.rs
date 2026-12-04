@@ -1447,20 +1447,28 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C, 
                     self.frame_polled(peer, (key, serial), stream);
                 }
             }
-            Event::LaneRoom { .. } => {
-                if let Some((key, serial, stream)) = lane
-                    && let Some(Some(conn)) = self.conns.get_mut(key)
-                    && conn.serial == serial
-                    && let Some(out) = conn
-                        .lanes_out
-                        .iter_mut()
-                        .find(|out| out.stream == Some(stream))
-                {
-                    out.room_waiting = false;
-                }
-            }
+            Event::LaneRoom { .. } => self.lane_room_polled(lane),
         }
         Some(event)
+    }
+
+    fn lane_room_polled(&mut self, lane: Option<(usize, u64, StreamId)>) {
+        if let Some((key, serial, stream)) = lane
+            && let Some(Some(conn)) = self.conns.get_mut(key)
+            && conn.serial == serial
+            && let Some(out) = conn
+                .lanes_out
+                .iter_mut()
+                .find(|out| out.stream == Some(stream))
+        {
+            out.room_waiting = false;
+            if out
+                .refused_limit
+                .is_some_and(|limit| Core::<C, B, D>::lane_has_room(out.queue.len(), limit))
+            {
+                out.refused_limit = None;
+            }
+        }
     }
 
     /// Dial `peer` at `address`, unless a connection to it exists or is being dialed: concurrent
@@ -4785,19 +4793,34 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
         }
     }
 
+    fn mark_lane_sent(&mut self, conn: &mut Conn<C::Role>, at: usize, limit: usize) {
+        if let Some(out) = conn.lanes_out.get_mut(at)
+            && out.refused_limit.is_some_and(|prev| limit <= prev)
+        {
+            out.refused_limit = None;
+        }
+        // A connection carrying frames is in use as one carrying exchanges is.
+        if let Some((peer, _)) = conn.peer {
+            self.admission.carried(peer, conn.key, self.now);
+        }
+    }
+
     fn queue_lane_tail(
         &mut self,
         conn: &mut Conn<C::Role>,
-        (at, rank): (usize, u8),
+        (target, taken): (LaneTarget, usize),
+        (rank, limit): (u8, usize),
         grant: Reservation,
         (prefix, frame): (&[u8; PREFIX_BYTES], &[u8]),
-        (taken, total): (usize, usize),
+        total: usize,
     ) -> Result<(), Refusal> {
         let needed = total.saturating_sub(taken);
         let mut bytes = match self.budget.materialize_buffer(grant, needed) {
             Ok(bytes) => bytes,
             Err(err) => {
-                if taken > 0 {
+                if let LaneTarget::Existing(at) = target
+                    && taken > 0
+                {
                     self.drop_half_written_lane(conn, at, err);
                 }
                 return Err(err);
@@ -4809,9 +4832,20 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
                 .get(taken.saturating_sub(PREFIX_BYTES)..)
                 .unwrap_or(&[]),
         );
+        let at = match target {
+            LaneTarget::Existing(at) => at,
+            LaneTarget::New(lane, window) => {
+                conn.lanes_out.push(LaneOut::new(lane, window));
+                conn.lanes_out.len().saturating_sub(1)
+            }
+        };
         if let Some(out) = conn.lanes_out.get_mut(at) {
             out.queue.push_back((rank, bytes));
+        } else {
+            self.budget.release(bytes);
+            return Err(Refusal::Lanes);
         }
+        self.mark_lane_sent(conn, at, limit);
         self.flush_lane(conn, at);
         Ok(())
     }
@@ -4842,34 +4876,27 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
         let grant = self
             .budget
             .reserve_grant(length(total), Lane::Class(class))?;
-        let at = match existing {
-            Some(at) => at,
-            None => {
-                conn.lanes_out.push(LaneOut::new(lane, limit));
-                conn.lanes_out.len().saturating_sub(1)
-            }
-        };
-        if let Some(out) = conn.lanes_out.get_mut(at)
-            && out.refused_limit.is_some_and(|prev| limit <= prev)
-        {
-            out.refused_limit = None;
-        }
-        // A connection carrying frames is in use as one carrying exchanges is.
-        if let Some((peer, _)) = conn.peer {
-            self.admission.carried(peer, conn.key, self.now);
-        }
-        // An idle lane writes the frame straight into its stream: what QUIC takes is copied once,
-        // from the caller's bytes, and only when taken < total is a buffer materialized for the
-        // remaining tail. One that takes all of it releases the accounting grant without touching
-        // any buffer pool.
         let rank = C::rank(class);
-        let taken = self.write_idle(conn, at, rank, &prefix, frame);
-        if taken >= total {
-            self.budget.release_grant(grant);
-            self.stats.frames_direct = self.stats.frames_direct.saturating_add(1);
-            return Ok(());
-        }
-        self.queue_lane_tail(conn, (at, rank), grant, (&prefix, frame), (taken, total))
+        let target = match existing {
+            Some(at) => {
+                // An idle open lane writes the frame straight into its stream: what QUIC takes is
+                // copied once, from the caller's bytes, and only when taken < total is a buffer
+                // materialized for the remaining tail. One that takes all of it releases the
+                // accounting grant without touching any buffer pool.
+                let taken = self.write_idle(conn, at, rank, (&prefix, frame), total);
+                if taken >= total {
+                    self.mark_lane_sent(conn, at, limit);
+                    self.budget.release_grant(grant);
+                    self.stats.frames_direct = self.stats.frames_direct.saturating_add(1);
+                    return Ok(());
+                }
+                (LaneTarget::Existing(at), taken)
+            }
+            // A brand-new lane has no stream yet (`write_idle` would be 0): defer inserting
+            // `LaneOut` and marking `admission.carried` until `materialize_buffer` succeeds.
+            None => (LaneTarget::New(lane, limit), 0),
+        };
+        self.queue_lane_tail(conn, target, (rank, limit), grant, (&prefix, frame), total)
     }
 
     /// Writes `prefix` and then `frame` to lane `at`'s stream while the lane holds no frame and its
@@ -4879,8 +4906,8 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
         conn: &mut Conn<C::Role>,
         at: usize,
         rank: u8,
-        prefix: &[u8],
-        frame: &[u8],
+        (prefix, frame): (&[u8], &[u8]),
+        total: usize,
     ) -> usize {
         let Some(stream) = conn.lanes_out.get(at).and_then(|out| {
             (out.queue.is_empty() && out.opener_written >= crate::lane::OPENER_BYTES)
@@ -4897,9 +4924,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
             .quic
             .send_stream(stream)
             .set_priority(priority::<C>(rank));
-        if let Some(total) = prefix.len().checked_add(frame.len())
-            && total <= SMALL_FRAME_STACK_BYTES
-        {
+        if total <= SMALL_FRAME_STACK_BYTES {
             return write_idle_coalesced(&mut conn.quic, stream, prefix, frame, total, allowed);
         }
         let Pushed::Took(head) = push(&mut conn.quic, stream, prefix, allowed) else {
@@ -5511,6 +5536,12 @@ fn finish(conn: &mut Conn<impl Sized>, stream: StreamId) -> Result<(), (Refusal,
         .send_stream(stream)
         .finish()
         .map_err(|_| (Refusal::Closed, false))
+}
+
+/// Destination of a lane frame when queueing a tail in [`Core::queue_lane_tail`].
+enum LaneTarget {
+    Existing(usize),
+    New(crate::LaneId, usize),
 }
 
 /// Coalesces a small `prefix || frame` onto a stack buffer so `write_idle` issues a single

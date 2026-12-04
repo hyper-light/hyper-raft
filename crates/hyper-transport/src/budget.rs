@@ -40,18 +40,28 @@ pub trait Budget<K> {
     /// Materializes a backing buffer holding at least `needed_len` bytes for a `reservation`
     /// obtained from [`Budget::reserve_grant`].
     ///
-    /// On allocation failure, returns the grant's bytes to the budget and fails with
-    /// [`Refusal::Budget`].
+    /// On failure (including `needed_len > reservation.granted()` or allocation failure), returns
+    /// the grant's bytes via [`Budget::release_grant`] when no backing capacity is attached (or
+    /// [`Budget::release`] otherwise) and fails with [`Refusal::Budget`].
     fn materialize_buffer(
         &mut self,
         mut reservation: Reservation,
         needed_len: usize,
     ) -> Result<Reservation, Refusal> {
-        reservation.clear();
-        if reservation.buffer.capacity() < needed_len
-            && reservation.buffer.try_reserve_exact(needed_len).is_err()
-        {
-            self.release(reservation);
+        let within_grant = u64::try_from(needed_len)
+            .ok()
+            .is_some_and(|need| need <= reservation.granted());
+        let fits = within_grant && {
+            reservation.clear();
+            reservation.buffer.capacity() >= needed_len
+                || reservation.buffer.try_reserve_exact(needed_len).is_ok()
+        };
+        if !fits {
+            if reservation.buffer.capacity() == 0 {
+                self.release_grant(reservation);
+            } else {
+                self.release(reservation);
+            }
             return Err(Refusal::Budget);
         }
         Ok(reservation)
@@ -207,20 +217,28 @@ impl Fixed {
             self.spare.push(buffer);
         }
     }
+    fn reserve_accounting(&mut self, bytes: u64) -> Result<(Reservation, usize), Refusal> {
+        let used = self
+            .used
+            .checked_add(bytes)
+            .filter(|used| *used <= self.capacity);
+        let wanted = usize::try_from(bytes).ok();
+        let (Some(used), Some(wanted)) = (used, wanted) else {
+            self.refused = self.refused.saturating_add(1);
+            return Err(Refusal::Budget);
+        };
+        self.used = used;
+        Ok((Reservation::new(bytes, Vec::new()), wanted))
+    }
 }
 
 impl<K> Budget<K> for Fixed {
     fn reserve(&mut self, bytes: u64, lane: Lane<K>) -> Result<Reservation, Refusal> {
         let is_window = matches!(lane, Lane::Window);
-        let grant = <Self as Budget<K>>::reserve_grant(self, bytes, lane)?;
+        let (grant, wanted) = self.reserve_accounting(bytes)?;
         if is_window {
             return Ok(grant);
         }
-        let Ok(wanted) = usize::try_from(bytes) else {
-            <Self as Budget<K>>::release_grant(self, grant);
-            self.refused = self.refused.saturating_add(1);
-            return Err(Refusal::Budget);
-        };
         <Self as Budget<K>>::materialize_buffer(self, grant, wanted)
     }
 
@@ -230,17 +248,7 @@ impl<K> Budget<K> for Fixed {
     }
 
     fn reserve_grant(&mut self, bytes: u64, _lane: Lane<K>) -> Result<Reservation, Refusal> {
-        let used = self
-            .used
-            .checked_add(bytes)
-            .filter(|used| *used <= self.capacity);
-        let wanted = usize::try_from(bytes).ok();
-        let (Some(used), Some(_wanted)) = (used, wanted) else {
-            self.refused = self.refused.saturating_add(1);
-            return Err(Refusal::Budget);
-        };
-        self.used = used;
-        Ok(Reservation::new(bytes, Vec::new()))
+        self.reserve_accounting(bytes).map(|(grant, _)| grant)
     }
 
     fn release_grant(&mut self, reservation: Reservation) {
@@ -410,6 +418,22 @@ mod tests {
         let mat = legacy.materialize_buffer(grant2, 32).unwrap();
         assert_eq!(mat.tag(), 9);
         legacy.release(mat);
+        assert_eq!(legacy.used, 0);
+
+        // Requesting past the grant refunds via release/release_grant cleanly.
+        let over = legacy.reserve_grant(32, Lane::Class(())).unwrap();
+        assert_eq!(
+            legacy.materialize_buffer(over, 33).err(),
+            Some(Refusal::Budget)
+        );
+        assert_eq!(legacy.used, 0);
+
+        let unattached = Reservation::tagged(32, Vec::new(), 9);
+        legacy.used += 32;
+        assert_eq!(
+            legacy.materialize_buffer(unattached, 33).err(),
+            Some(Refusal::Budget)
+        );
         assert_eq!(legacy.used, 0);
     }
 }

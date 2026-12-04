@@ -307,9 +307,11 @@ may instead be lossless (`Classes::lossless`, 2026-10-15), for frames that are t
 copy (focal's event bus; Raft sends its messages again, a bus does not). Its frame waits for the
 budget, its lane unread so QUIC's flow control holds the sender, and asks again whenever bytes come
 back (`Reading::Reserving`, `Endpoint::retry_reserving`); a frame past its class bound is still
-refused. Its lane holds one frame beyond what QUIC took and then refuses `LaneFull`: QUIC's stream
-holds what the peer's credit allows, as a socket's send buffer does, whose writer waits once it is
-full, and the sender waits at the sender. Counted in frames alone, focal's bus held 64 MiB behind
+refused. Its lane holds `Limits::lossless_lane_window` frames beyond what QUIC took (`1` by
+convention, bounded within `1..=lane_window`) and then refuses `LaneFull` (emitting
+`Event::LaneRoom` only once the queue drops below the refused limit): QUIC's stream holds what
+the peer's credit allows, as a socket's send buffer does, whose writer waits once it is full, and
+the sender waits at the sender. Counted in frames alone, focal's bus held 64 MiB behind
 a path of about 100 kB, 2.6 s at the median; bounded by the congestion window (TCP Small Queues'
 rule, Dumazet 2012) it held as much as CUBIC's window, which on loopback, where nothing is lost,
 grew to 1.55 GB: a publisher the node held queued 470 ms in its own lane. And an owner that cannot take more holds the
@@ -1220,21 +1222,30 @@ Tests: `crc::tests::the_checksum_is_crc32c_and_goes_on_from_any_division` (the c
 value, and every division of a buffer giving the whole's sum), and `exchange.rs`'s frame whose own
 checksum a producer writes with the crc32c crate.
 
-## 4o. A frame on an idle lane is written straight into its stream (2026-10-16)
+## 4o. A frame on an idle lane is written straight into its stream (2026-10-16; updated H3)
 
 `send_frame` copied every frame into a buffer of its own, queued it on its lane, and the lane's
 flush copied it again into QUIC's stream: two copies of each frame before QUIC's own. At saturation
 a bus node spent 1.43 % of its time in the first and 1.36 % in the second (perf, memcpy's callers).
-A frame sent on a lane that holds none, its opening written, is now written straight from the
-sender's bytes into the stream, within what its class may spend (`write_idle`); only what QUIC
-leaves is copied into the frame's buffer and waits in the lane, behind nothing. The buffer is
-reserved before anything is written, so a stream that takes part of a frame always leaves room for
-the rest, and one that takes all of it gives the buffer back unused. `Stats::frames_direct` counts
-the frames written so.
+A frame sent on an open lane that holds none, its opening written, is now written straight into the
+stream within what its class may spend (`write_idle`); small frames (`PREFIX_BYTES + frame.len()
+<= SMALL_FRAME_STACK_BYTES`, `1_024` bytes within `STREAM_BYTES_PER_PACKET`) stage `prefix ||
+frame` onto a stack buffer so QUIC issues a single `SendStream::write` instead of two
+(`write_idle_coalesced`), halving per-frame `SendBuffer` allocations (`benches/allocs.rs`: `2.00
+-> 1.00` allocations/frame, `0.12 -> 0.09` reallocations/frame, `610 -> 570` B). Before
+`write_idle` runs, an accounting-only grant is taken (`Budget::reserve_grant`, checking capacity
+without touching the buffer pool), so over-budget calls return `Refusal::Budget` without touching
+QUIC's `SendStream`. A direct hit (`taken >= total`) gives the grant back through
+`Budget::release_grant` with zero buffer-pool churn; only a partial or queued frame materializes a
+backing buffer for `total - taken` bytes (`Budget::materialize_buffer`), and a fresh lane defers
+inserting `LaneOut` and marking `Admission::carried` until `materialize_buffer` succeeds.
+`Stats::frames_direct` counts the frames written directly.
 
-Test: `exchange::a_frame_on_an_idle_lane_is_written_straight_into_its_stream` (40 frames, each sent
-once the lane is drained: the first opens the lane through its queue, the other 39 go straight in,
-every frame arrives in order).
+Tests: `exchange::a_frame_on_an_idle_lane_is_written_straight_into_its_stream`,
+`exchange::direct_send_fast_path_avoids_buffer_materialization_and_pool_churn`,
+`exchange::budget_refusal_on_send_frame_leaves_quic_stream_untouched_and_framing_intact`,
+`exchange::partial_push_in_write_idle_materializes_tail_buffer_with_intact_framing`, and
+`exchange::materialize_buffer_failure_on_new_lane_leaks_no_lane_out_slots`.
 
 ## 4p. A stream's unacknowledged data read by binary search (2026-10-16)
 

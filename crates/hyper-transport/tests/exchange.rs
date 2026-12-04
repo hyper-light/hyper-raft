@@ -4423,6 +4423,8 @@ struct SpyBudget {
     reserve_grants: u64,
     release_grants: u64,
     materializations: Vec<usize>,
+    fail_materializations_left: usize,
+    failed_materializations: u64,
 }
 
 impl SpyBudget {
@@ -4434,6 +4436,15 @@ impl SpyBudget {
             reserve_grants: 0,
             release_grants: 0,
             materializations: Vec::new(),
+            fail_materializations_left: 0,
+            failed_materializations: 0,
+        }
+    }
+
+    fn failing_materializations(capacity: u64, max_spare: usize, failures: usize) -> Self {
+        Self {
+            fail_materializations_left: failures,
+            ..Self::new(capacity, max_spare)
         }
     }
 }
@@ -4466,6 +4477,12 @@ impl<K> Budget<K> for SpyBudget {
         reservation: Reservation,
         needed_len: usize,
     ) -> Result<Reservation, Refusal> {
+        if self.fail_materializations_left > 0 {
+            self.fail_materializations_left -= 1;
+            self.failed_materializations += 1;
+            <Fixed as Budget<K>>::release_grant(&mut self.inner, reservation);
+            return Err(Refusal::Budget);
+        }
         self.materializations.push(needed_len);
         <Fixed as Budget<K>>::materialize_buffer(&mut self.inner, reservation, needed_len)
     }
@@ -5028,4 +5045,55 @@ fn lossless_lane_room_never_fires_prematurely_on_mixed_lane() {
             frame(6),
         ]
     );
+}
+
+/// Transient `materialize_buffer` failures on fresh `LaneId`s leak zero `LaneOut` slots against
+/// `Limits::lanes_per_peer` and zero budget bytes, and subsequent sends on new `LaneId`s succeed
+/// cleanly once `materialize_buffer` recovers.
+#[test]
+fn materialize_buffer_failure_on_new_lane_leaks_no_lane_out_slots() {
+    let pair = Pair::new();
+    let mut narrow = limits();
+    narrow.lanes_per_peer = 2;
+    let mut net = connected_spy::<Kept, Kept>(
+        &pair,
+        narrow,
+        narrow,
+        SpyBudget::failing_materializations(256 << 20, 8, 4),
+        256 << 20,
+    );
+    let baseline_used = net.a.budget().inner.used();
+
+    // Fail `materialize_buffer` on 4 distinct fresh LaneIds (> lanes_per_peer = 2).
+    for lane in 0..4u32 {
+        assert_eq!(
+            net.a.send_frame(2, lane, Kind::Append, b"fail-mat"),
+            Err(Refusal::Budget)
+        );
+        assert_eq!(net.a.budget().inner.used(), baseline_used);
+    }
+    assert_eq!(net.a.budget().failed_materializations, 4);
+
+    // Once `materialize_buffer` recovers, all `lanes_per_peer = 2` slots remain available.
+    net.a.send_frame(2, 10, Kind::Append, b"lane-10").unwrap();
+    net.a.send_frame(2, 11, Kind::Append, b"lane-11").unwrap();
+    assert_eq!(
+        net.a.send_frame(2, 12, Kind::Append, b"lane-12"),
+        Err(Refusal::Lanes)
+    );
+
+    let mut received = Vec::new();
+    net.until(TURNS, |net| {
+        while let Some(event) = net.b.poll_event() {
+            if let Event::Frame { lane, frame, .. } = event {
+                received.push((lane, frame.bytes().to_vec()));
+                net.b.release(frame);
+            }
+        }
+        received.len() == 2
+    });
+    assert!(received.contains(&(10, b"lane-10".to_vec())));
+    assert!(received.contains(&(11, b"lane-11".to_vec())));
+    assert_eq!(net.b.stats().lanes_refused, 0);
+    assert_eq!(net.a.budget().inner.used(), baseline_used);
 }

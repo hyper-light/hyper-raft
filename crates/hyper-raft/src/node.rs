@@ -822,6 +822,9 @@ impl<S: Storage> RawNode<S> {
     /// Proposes a change of the configuration; one that could not be read
     /// when applied is refused here.
     pub fn propose_conf_change(&mut self, context: Vec<u8>, change: &ConfChangeV2) -> Result<()> {
+        if self.raft.is_witness(self.raft.id()) {
+            return Err(Error::NotPromotable);
+        }
         // What could not be read when it is applied is not proposed.
         let plan = Plan::of(change)?;
         if self.raft.forbids_conf_change(&plan) {

@@ -1448,9 +1448,12 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         })
     }
 
-    /// Proposes a change of the configuration.
+    /// Proposes a change of the configuration. Witnesses refuse with `NotPromotable`.
     pub fn change(&mut self, context: Vec<u8>, change: &ConfChangeV2) -> Result<(), ReplicaError> {
         self.guarded(|r| {
+            if r.witness {
+                return Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable));
+            }
             r.takes()?;
             r.reserve(bytes(change.encoded_len().saturating_add(context.len())))?;
             let proposed = r.node.propose_conf_change(context, change);

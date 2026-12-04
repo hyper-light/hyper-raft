@@ -6467,6 +6467,10 @@ fn witness_follower_refuses_propose_batch_and_fast_proposals() {
         witness.propose_fast(vec![], b"fast".to_vec()),
         Err(Error::NotPromotable)
     );
+    assert_eq!(
+        witness.propose_conf_change(vec![], &ConfChangeV2::default()),
+        Err(Error::NotPromotable)
+    );
     // Direct MsgPropose handed to Raft::step on a witness follower is also refused.
     assert_eq!(
         witness.step(Message {

@@ -540,8 +540,10 @@ impl Votes {
         self.slots.last().map_or(0, |slot| slot.index)
     }
     fn prepare_choice(&mut self, member: NodeId, entry: &Entry) -> Result<(Choice, usize)> {
-        let size = bytes(entry);
-        if self.bytes.saturating_add(size) > self.max_bytes {
+        let min_size = std::mem::size_of::<Entry>()
+            .saturating_add(entry.data.len())
+            .saturating_add(entry.context.len());
+        if self.bytes.saturating_add(min_size) > self.max_bytes {
             return Err(Error::Capacity("entries voted for"));
         }
         let mut voters = self.take_voters();
@@ -553,6 +555,11 @@ impl Votes {
             self.recycle_voters(voters);
             return Err(Error::Capacity("entries voted for"));
         };
+        let size = bytes(&copied);
+        if self.bytes.saturating_add(size) > self.max_bytes {
+            self.recycle_voters(voters);
+            return Err(Error::Capacity("entries voted for"));
+        }
         voters.push(member);
         Ok((
             Choice {
@@ -1103,6 +1110,26 @@ mod tests {
         capped.voters(2, &mut recorded).unwrap();
         assert_eq!(recorded, vec![1]);
         capped.check().unwrap();
+    }
+    #[test]
+    fn slack_input_entry_keeps_exact_vote_byte_accounting() {
+        let mut data = Vec::with_capacity(64);
+        data.extend_from_slice(b"eightbyt");
+        let mut context = Vec::with_capacity(32);
+        context.extend_from_slice(b"ctx");
+        let slack_entry = Entry {
+            index: 1,
+            term: 1,
+            data,
+            context,
+            ..Entry::default()
+        };
+        let mut votes = Votes::new(4, bytes_of(64), 3);
+        votes.vote(1, &slack_entry).unwrap();
+        votes.check().unwrap();
+        let _ = votes.take_most(1).unwrap();
+        assert_eq!(votes.bytes, 0);
+        votes.check().unwrap();
     }
     #[test]
     fn who_holds_what_was_taken_is_known_until_it_is_committed() {

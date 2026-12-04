@@ -1736,14 +1736,14 @@ Tests (`crates/hyper-durable/tests`):
   witness never silently loses membership state), allowing `Replica::compact` to advance a
   witness's WAL start and drain `compactable_bytes()` / `sizes` while upholding I8 (`repair_at_open`
   runs uniformly for witnesses and data voters so reopen always restores the exact durable
-  `ConfState`). Witness replicas also refuse client `propose`, `propose_batch` and `propose_fast`
-  calls cleanly with `ReplicaError::Refused(hyper_raft::Error::NotPromotable)` before touching the
-  memory budget.
+  `ConfState`). Witness replicas also refuse client `propose`, `propose_batch`, `propose_fast`
+  and `change` calls cleanly with `ReplicaError::Refused(hyper_raft::Error::NotPromotable)` before
+  touching the memory budget.
 - **Zero-allocation batching and closed-loop buffer reuse (`Replica::{propose_batch,
   recycle_messages}`, `GroupLog::{take_entry_buf, shrink_spares}`, `LogStore::shrink_spares`,
-  `encode_entry_into`):** `propose` and `propose_batch` reserve checked byte budgets including
-  `entries.len() * size_of::<Entry>()` and `context.len().max(context.capacity())` +
-  `data.len().max(data.capacity())`, returning `ReplicaError::Budget(u64::MAX)` on overflow;
+  `encode_entry_into`):** `propose`, `propose_batch` and `propose_fast` reserve checked byte
+  budgets including `entries.len() * size_of::<Entry>()` and `context.len().max(context.capacity())`
+  + `data.len().max(data.capacity())`, returning `ReplicaError::Budget(u64::MAX)` on overflow;
   `Replica::write_ready` borrows `&[Entry]` directly from `RawNode::ready_in_place`; `GroupStore`
   reuses cleared entry buffers pooled by `Mirror` eviction (`SpareEntries`, bounded by `group_cache`
   / `frame_room` with a 2× `take_entry_buf` slack guard and exact-fit `decode_page`); and

@@ -4406,5 +4406,9 @@ fn witness_replica_follower_refuses_propose_batch_and_fast() {
         rs[2].propose_fast(Vec::new(), b"y".to_vec()),
         Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable))
     );
+    assert_eq!(
+        rs[2].change(Vec::new(), &ConfChangeV2::default()),
+        Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable))
+    );
     assert!(pump(&mut rs[2]).messages.is_empty());
 }

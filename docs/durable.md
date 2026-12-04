@@ -1206,19 +1206,23 @@ pub trait LogStore: hyper_raft::Storage {
     fn keep_after(&mut self, index: u64);
     /// What the store keeps past its budget for that, which the replica's budget counts.
     fn kept_bytes(&self) -> u64;
+    /// Visits durable `[start, end]` entry batches cleanly sized within `limit` (`max_size`).
+    fn visit_batches<'a>(&mut self, ...) -> Result<..., ...>;
 }
 
 /// What the shell asks of a state machine.
 pub trait StateMachine {
     type Answer;
-    fn apply(&mut self, entry: &Entry, answers: &mut Vec<Self::Answer>) -> Result<(), Fatal>;
+    fn apply(&mut self, entry: &EntryRef<'_>, answers: &mut Vec<Self::Answer>) -> Result<(), Fatal>;
+    /// Applies a contiguous slice of normal committed entries (defaults to looping [`Self::apply`]).
+    fn apply_batch(&mut self, entries: &[EntryRef<'_>], answers: &mut Vec<Self::Answer>) -> Result<(), Fatal>;
     /// The change as its entry stated it, and the configuration it left.
     fn apply_change(&mut self, at: Point, change: &ConfChangeV2, configuration: &ConfState)
         -> Result<(), Fatal>;
     /// The index and term a restart opens at (§4.3).
     fn durable(&self) -> Point;
     /// Whether a member acts on this entry at its next start (§4.1).
-    fn acts_at_start(&self, entry: &Entry) -> bool;
+    fn acts_at_start(&self, entry: &EntryRef<'_>) -> bool;
     fn image(&mut self, at: Point) -> Result<ImageSource, Fatal>;
     fn install(&mut self, image: ImageSink, at: Point) -> Result<(), Fatal>;
     /// The bytes `image` would write now, or none for a machine that keeps no image (§6.1).
@@ -1233,7 +1237,15 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// What the node's failure detectors believe of a member's node (timing step L-2).
     pub fn suspect(&mut self, member: NodeId) -> Result<(), ReplicaError>;
     pub fn trust(&mut self, member: NodeId) -> Result<(), ReplicaError>;
+    pub fn suspect_held(&mut self, member: NodeId) -> Result<(), ReplicaError>;
+    pub fn trust_held(&mut self, member: NodeId) -> Result<(), ReplicaError>;
     pub fn restarted(&mut self, member: NodeId) -> Result<(), ReplicaError>;
+    pub fn hold_apply(&mut self, held: bool);
+    pub fn apply_held(&self) -> bool;
+    pub fn grow_members(&mut self, members: usize) -> bool;
+    pub fn set_max_size_per_msg(&mut self, bytes: u64) -> Result<(), ReplicaError>;
+    pub fn set_quiet(&mut self, quiet: Duration);
+    pub fn quiet(&self) -> Duration;
     /// The group's span and round tail, from hyper-timing's law over the measured paths.
     pub fn set_timing(&mut self, timing: Timing) -> Result<(), ReplicaError>;
     /// When to drive though nothing arrives; none for a group with nothing in flight.
@@ -1534,31 +1546,38 @@ directory once, at create.
   `Fault::Held` (§2.4). hyper-log's handle, the RAM store and the tests' stores hold nothing
   (`Infallible`). `tests/shell.rs` holds a write whose entry needs a precondition until its
   owner meets it, and stops a member between the release and the write made again.
-- **`StateMachine`** (`src/machine.rs`) applies an `EntryRef`, borrowed, with no copy, and each
-  change with the change its entry stated (its context among it); its `durable` point carries its
-  term (§4.3); `image` (with the configuration held at its point, §2.3), `install` (durable
+- **`StateMachine`** (`src/machine.rs`) applies an `EntryRef`, borrowed with no copy, either one
+  entry at a time (`apply`) or in contiguous normal-entry batches (`apply_batch`, flushed ahead of
+  any `ConfChange`, `acts_at_start` fence, or `page` byte limit via `LogStore::visit_batches`), and
+  each change with the change its entry stated (its context among it); its `durable` point carries
+  its term (§4.3); `image` (with the configuration held at its point, §2.3), `install` (durable
   before it returns) and `persist` are its snapshot and compaction, and `image_bytes` what its
   image would take, against which a log never compacted is weighed (§6.1).
-- **`Replica`** (`src/replica.rs`): `open`, `step`, `suspect`, `trust`, `restarted`,
-  `set_timing`, `set_carriage` (the window a leader keeps in flight to a member, `docs/raft.md`
-  §3.2, R16), `deadline`, `campaign`, `propose`, `propose_fast`, `change`, `catch_up` (where
-  catching up a learner stands, for its owner to promote it, R13), `read`, `transfer`,
-  `report_unreachable`, `report_snapshot`, `drive`, `compact`, `compaction_due` and
-  `compactable_bytes` (the thesis's compaction rule, §6.1, R22), `resume`, `held`, `release`;
-  the owner's policy, `set_priority` and `set_inflight_bytes` (the core's, as focal's owners set
-  them from placement and from what a path carries, a window stated outright where `set_carriage`
-  derives it); what the owner reads to admit and account, `reads_held` (reads confirmed that wait
-  for their apply, which an owner bounding reads counts beside the core's) and `budget_mut` (an
-  owner whose budget charges by lane says which before a call); and on ticks (§8), `tick`, `beat`,
+- **`Replica`** (`src/replica.rs`): `open`, `step`, `suspect`, `trust`, `suspect_held`,
+  `trust_held`, `restarted`, `set_timing`, `set_carriage` (the window a leader keeps in flight to
+  a member, `docs/raft.md` §3.2, R16), `deadline`, `campaign`, `propose`, `propose_fast`, `change`,
+  `catch_up` (where catching up a learner stands, for its owner to promote it, R13), `read`,
+  `transfer`, `report_unreachable`, `report_snapshot`, `drive`, `compact`, `compaction_due` and
+  `compactable_bytes` (the thesis's compaction rule, §6.1, R22), `hold_apply`, `apply_held`,
+  `grow_members`, `set_max_size_per_msg`, `resume`, `held`, `release`; the owner's policy,
+  `set_priority` and `set_inflight_bytes` (the core's, as focal's owners set them from placement
+  and from what a path carries, a window stated outright where `set_carriage` derives it); what the
+  owner reads to admit and account, `reads_held` (reads confirmed that wait for their apply, which
+  an owner bounding reads counts beside the core's) and `budget_mut` (an owner whose budget charges
+  by lane says which before a call); and on ticks (§8), `tick`, `beat`,
   `set_randomized_election_timeout`, `set_patience`; and a leader's patience with its own disk,
   the law's (§4.2): `disk_fill`, `hand_over_time` and `hand_overs_timed`, the hand-overs it began,
   `handed_over`, and `out_since`, its oldest write out, which its owner tells the node's liveness
-  stream (`Driven::out_since`, `hyper_liveness::Liveness::on_pending`).
+  stream (`Driven::out_since`, `hyper_liveness::Liveness::on_pending`). While `hold_apply(true)`
+  holds committed entries from `apply` / `apply_batch` / `apply_change`, ticks, votes, appends, and
+  snapshot installs (`MsgSnapshot` calling `StateMachine::install`) continue, and lifting a fence
+  on install preserves the owner's hold.
   `Settings::elections` is stated by every owner, with no default. Every call runs inside the unwind boundary. A drive takes the log's answers first and
   only then, applies what the fence allows, one page at most (§2.2), takes at most one `Ready`
   (§7's quantum), and writes the
   commit alone when the fence or a quiet period asks. `Settings::quiet` is the owner's period;
-  an owner whose period is a measure that moves restates it as it moves (`Replica::set_quiet`), as
+  an owner whose period is a measure that moves restates it as it moves (`Replica::set_quiet`, read
+  back by `Replica::quiet`), as
   an event-driven owner's is the interval its liveness stream sends at.
   Elections are by suspicion (L-2, §8), or on the owner's ticks until it elects so: by suspicion, no
   ticks; a drive wakes the core and `Driven::wake` says

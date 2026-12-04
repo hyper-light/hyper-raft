@@ -473,9 +473,12 @@ fn bytes(len: usize) -> u64 {
 }
 
 /// Whether `message` brings the core something it keeps: entries, a snapshot, or a context (a
-/// read's, which the core holds until it is confirmed).
+/// read's, which the core holds until it is confirmed). `MsgHeartbeatResponse` contexts only echo
+/// heartbeat or lease tokens back to the leader and are never retained.
 fn keeps_something(message: &Message) -> bool {
-    !message.entries.is_empty() || message.snapshot.is_some() || !message.context.is_empty()
+    !message.entries.is_empty()
+        || message.snapshot.is_some()
+        || (!message.context.is_empty() && message.msg_type != MessageType::MsgHeartbeatResponse)
 }
 
 /// Whether `message` answers what this member asked, which it answers with nothing.
@@ -724,8 +727,9 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// the commit fence's (Amphora's replication.md, "Decision (lane P6)": a caller's session runs
     /// on a connection of its own, lent the database's one write lock). Committed entries given to
     /// apply wait behind the fence, the core gives out no more (`RawNode::pause_apply`), and
-    /// everything else goes on: ticks, votes, appends and their writes. Lifted, what waits is
-    /// walked at the next drive as a range past a drive's page is, the commit fence's rule kept.
+    /// everything else goes on: ticks, votes, appends, snapshot installs (`MsgSnapshot` still calls
+    /// [`StateMachine::install`]), and their writes. Lifted, what waits is walked at the next
+    /// drive as a range past a drive's page is, the commit fence's rule kept.
     pub fn hold_apply(&mut self, held: bool) {
         self.held = held;
         if held {
@@ -1485,9 +1489,10 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// record, less the record's own bytes, said whenever that bound moves. Appends already built
     /// keep their size. Refused, nothing changed, past what may be uncommitted.
     pub fn set_max_size_per_msg(&mut self, bytes: u64) -> Result<(), ReplicaError> {
-        self.node
-            .set_max_size_per_msg(bytes)
-            .map_err(ReplicaError::Refused)
+        self.guarded(|r| {
+            let set = r.node.set_max_size_per_msg(bytes);
+            r.heard(set)
+        })
     }
 
     /// The member's election priority (`hyper_raft::RawNode::set_priority`): policy its owner
@@ -2462,7 +2467,9 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             .map(|s| bytes(s.data.len()));
         if self.fence.take().is_some() {
             self.paged = false;
-            self.node.resume_apply();
+            if !self.held {
+                self.node.resume_apply();
+            }
         }
     }
 

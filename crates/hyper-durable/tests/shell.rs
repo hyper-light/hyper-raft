@@ -726,6 +726,18 @@ fn a_full_budget_takes_what_lets_it_drain_and_refuses_what_it_would_keep() {
             "{msg_type:?} refused for room: {outcome:?}"
         );
     }
+    let lease_hb_ack = r.step(Message {
+        msg_type: MessageType::MsgHeartbeatResponse,
+        from: 2,
+        to: 1,
+        term,
+        context: vec![1, 2, 3, 4, 5, 6, 7],
+        ..Message::default()
+    });
+    assert!(
+        !matches!(lease_hb_ack, Err(ReplicaError::Budget(_))),
+        "MsgHeartbeatResponse carrying echoed lease token refused for room: {lease_hb_ack:?}"
+    );
 }
 
 /// A state machine that unwinds on an entry.
@@ -4024,4 +4036,107 @@ fn additive_replica_ergonomics_work_as_designed() {
     assert_eq!(out_after_lift.answers.len(), 2);
     assert_eq!(r2.applied().index, before + 2);
     assert!(!r2.core().apply_paused());
+
+    // 3) Snapshot install still installs image on `hold_apply(true)` without prematurely resuming
+    //    `apply_paused` when a commit fence is lifted while `hold_apply(true)` is active.
+    let conf3 = voters(&[1, 2, 3]);
+    let mut s3 = settings(1, 9);
+    s3.core.apply_unpersisted = true;
+    let mut r3 = Replica::open(
+        &s3,
+        SimStore::new(4),
+        Kv::new(conf3.clone(), false),
+        Unbounded,
+    )
+    .unwrap();
+    r3.campaign().unwrap();
+    for asked in [MessageType::MsgRequestPreVote, MessageType::MsgRequestVote] {
+        let answer = match asked {
+            MessageType::MsgRequestPreVote => MessageType::MsgRequestPreVoteResponse,
+            _ => MessageType::MsgRequestVoteResponse,
+        };
+        let out = pump(&mut r3);
+        for m in out.messages {
+            if m.msg_type == asked {
+                r3.step(Message {
+                    msg_type: answer,
+                    from: m.to,
+                    to: 1,
+                    term: m.term,
+                    ..Message::default()
+                })
+                .unwrap();
+            }
+        }
+    }
+    pump(&mut r3);
+    assert!(r3.is_leader());
+    let noop_idx = r3.core().raft.log().last_index().unwrap();
+    let noop_term = r3.term();
+    for from in [2u64, 3] {
+        r3.step(Message {
+            msg_type: MessageType::MsgAppendResponse,
+            from,
+            to: 1,
+            term: noop_term,
+            index: noop_idx,
+            ..Message::default()
+        })
+        .unwrap();
+    }
+    pump(&mut r3);
+
+    r3.propose(Vec::new(), b"fence:f1".to_vec()).unwrap();
+    let mut o3 = Output::default();
+    r3.drive(now(), waker(), &mut o3).unwrap();
+    let last3 = r3.core().raft.log().last_index().unwrap();
+    let term3 = r3.term();
+    for from in [2u64, 3] {
+        r3.step(Message {
+            msg_type: MessageType::MsgAppendResponse,
+            from,
+            to: 1,
+            term: term3,
+            index: last3,
+            ..Message::default()
+        })
+        .unwrap();
+    }
+    o3.clear();
+    r3.drive(now(), waker(), &mut o3).unwrap();
+    assert!(r3.behind_fence().is_some());
+    r3.hold_apply(true);
+    assert!(r3.apply_held());
+    assert!(r3.core().apply_paused());
+
+    let mut snap_kv = Kv::new(conf3.clone(), false);
+    snap_kv.now.entries.push((5, 2, b"snap5".to_vec()));
+    snap_kv.now.applied = Point { index: 5, term: 2 };
+    let mut snap_data = Vec::new();
+    snap_kv.image(&mut snap_data).unwrap();
+    r3.step(Message {
+        msg_type: MessageType::MsgSnapshot,
+        from: 2,
+        to: 1,
+        term: 2,
+        snapshot: Some(Box::new(Snapshot {
+            data: snap_data,
+            metadata: Some(SnapshotMetadata {
+                conf_state: Some(conf3),
+                index: 5,
+                term: 2,
+            }),
+        })),
+        ..Message::default()
+    })
+    .unwrap();
+    pump(&mut r3);
+    assert_eq!(r3.applied().index, 5);
+    assert!(r3.apply_held());
+    assert!(
+        r3.core().apply_paused(),
+        "snapshot install must not call resume_apply while hold_apply(true)"
+    );
+    r3.hold_apply(false);
+    assert!(!r3.core().apply_paused());
 }

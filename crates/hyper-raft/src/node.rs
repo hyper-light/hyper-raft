@@ -639,7 +639,7 @@ impl<S: Storage> RawNode<S> {
     /// The bytes of entries one message carries from the next append on
     /// ([`Raft::set_max_size_per_msg`]).
     pub fn set_max_size_per_msg(&mut self, bytes: u64) -> Result<()> {
-        self.raft.set_max_size_per_msg(bytes)
+        self.operate(|raft| raft.set_max_size_per_msg(bytes))
     }
     /// Feeds the monotonic clock reading `now_ns` (nanoseconds) for opt-in `LeaseRead`
     /// ([`Raft::set_lease_clock`]).

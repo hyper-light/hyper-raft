@@ -2279,6 +2279,7 @@ impl<S: Storage> Raft<S> {
         if let Some(progress) = self.tracker.get_mut(self.id) {
             progress.update_committed(committed);
         }
+        self.recompute_lease();
         self.release_deferred_reads()?;
         Ok(true)
     }
@@ -2325,7 +2326,8 @@ impl<S: Storage> Raft<S> {
         Ok(())
     }
     fn reset(&mut self, term: u64) -> Result<()> {
-        if self.term != term {
+        let term_changed = self.term != term;
+        if term_changed {
             self.term = term;
             self.vote = 0;
         }
@@ -2364,7 +2366,7 @@ impl<S: Storage> Raft<S> {
         self.read_only.clear();
         self.deferred_reads.clear();
         self.pending_request_snapshot = 0;
-        self.revoke_lease();
+        self.reset_lease(term_changed);
         // Only a leader applies before its own write is durable.
         self.log.unpersisted_after = u64::MAX;
         let next = self.log.last_index()?.saturating_add(1);
@@ -3910,6 +3912,9 @@ impl<S: Storage> Raft<S> {
                 self.read_only.add(committed, context, from, self.id)?;
                 let round = self.read_only.asked();
                 let carried = ReadOnly::round_context(&heartbeat, round)?;
+                if let Some(lease) = self.lease.as_deref_mut() {
+                    lease.begin_readonly_heartbeat(&heartbeat, round);
+                }
                 self.bcast_heartbeat_with(Some(&carried))
             }
         }
@@ -4050,6 +4055,7 @@ impl<S: Storage> Raft<S> {
                 .get(message.from)
                 .is_some_and(|progress| progress.matched == last)
         {
+            self.block_lease_for_term();
             self.send(proto::message(message.from, MessageType::MsgTimeoutNow))?;
         }
         Ok(())
@@ -4203,7 +4209,7 @@ impl<S: Storage> Raft<S> {
             watch.transfer = Arm::Unset { round: false };
         }
         self.lead_transferee = Some(target);
-        self.revoke_lease();
+        self.block_lease_for_term();
         let last = self.log.last_index()?;
         if self
             .tracker
@@ -4962,7 +4968,7 @@ impl<S: Storage> Raft<S> {
     /// log is asked to campaign at once, so the group does not wait out an election timeout, and
     /// this member follows.
     fn hand_leadership_on(&mut self) -> Result<()> {
-        self.revoke_lease();
+        self.block_lease_for_term();
         {
             let last = self.log.last_index()?;
             let configuration = self.tracker.configuration();
@@ -5508,17 +5514,11 @@ impl<S: Storage> Raft<S> {
             return;
         };
         if lease.advance_clock(now_ns) {
-            for (_, progress) in self.tracker.iter_mut() {
-                progress.clear_lease_anchor();
-            }
+            self.clear_peer_lease_anchors();
             return;
         }
-        if self.state == StateRole::Leader
-            && self.tracker.is_singleton()
-            && self.tracker.configuration().votes(self.id)
-            && self.lead_transferee.is_none()
-        {
-            lease.until_ns = now_ns.saturating_add(lease.duration_ns);
+        if self.tracker.is_singleton() && self.tracker.configuration().votes(self.id) {
+            self.recompute_lease();
         }
     }
     /// Updates the monotonic `LeaseRead` clock to `now_ns` and advances one tick ([`Raft::tick`]).
@@ -5549,50 +5549,63 @@ impl<S: Storage> Raft<S> {
     }
     /// Whether this leader holds a valid quorum lease at `now_ns`.
     pub fn lease_valid_at(&self, now_ns: u64) -> bool {
-        if self.state != StateRole::Leader
-            || !self.commit_to_current_term()
-            || self.lead_transferee.is_some()
-        {
-            return false;
-        }
-        let Some(lease) = self.lease.as_ref() else {
-            return false;
-        };
-        if self.tracker.is_singleton() && self.tracker.configuration().votes(self.id) {
-            return !lease.is_clock_regressed_at(now_ns);
-        }
-        lease.is_valid_at(now_ns)
+        self.lease_eligible()
+            && self
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.is_valid_at(now_ns))
     }
     /// Expiration timestamp (`lease_until_ns`) of the active quorum lease, or `0` when disabled,
-    /// unestablished, or invalidated.
+    /// unestablished, pre-commit, term-blocked, or invalidated.
     pub fn lease_until_ns(&self) -> u64 {
-        if self.state != StateRole::Leader || self.lead_transferee.is_some() {
+        if !self.lease_eligible() {
             return 0;
         }
-        self.lease.as_ref().map_or(0, |lease| lease.until_ns)
+        self.lease
+            .as_ref()
+            .filter(|lease| !lease.is_regressed())
+            .map_or(0, |lease| lease.until_ns)
     }
-    fn can_serve_lease_read(&self) -> bool {
+    fn lease_eligible(&self) -> bool {
         self.state == StateRole::Leader
             && self.commit_to_current_term()
             && self.lead_transferee.is_none()
-            && self.lease.as_ref().is_some_and(|lease| lease.is_valid())
+            && self.lease.as_ref().is_some_and(|lease| !lease.is_blocked())
     }
-    fn revoke_lease(&mut self) {
-        if let Some(lease) = self.lease.as_deref_mut() {
-            lease.revoke();
-        }
+    fn can_serve_lease_read(&self) -> bool {
+        self.lease_eligible() && self.lease.as_ref().is_some_and(|lease| lease.is_valid())
+    }
+    fn clear_peer_lease_anchors(&mut self) {
         for (_, progress) in self.tracker.iter_mut() {
             progress.clear_lease_anchor();
         }
     }
+    fn reset_lease(&mut self, clear_block: bool) {
+        if let Some(lease) = self.lease.as_deref_mut() {
+            if clear_block {
+                lease.clear_term_block();
+            } else {
+                lease.revoke();
+            }
+        }
+        self.clear_peer_lease_anchors();
+    }
+    fn block_lease_for_term(&mut self) {
+        if let Some(lease) = self.lease.as_deref_mut() {
+            lease.block_for_term();
+        }
+        self.clear_peer_lease_anchors();
+    }
     fn recompute_lease(&mut self) {
+        if !self.lease_eligible() {
+            if let Some(lease) = self.lease.as_deref_mut() {
+                lease.until_ns = 0;
+            }
+            return;
+        }
         let Some(lease) = self.lease.as_deref_mut() else {
             return;
         };
-        if self.state != StateRole::Leader || self.lead_transferee.is_some() {
-            lease.until_ns = 0;
-            return;
-        }
         let Some(now_ns) = lease.active_clock_ns() else {
             lease.until_ns = 0;
             return;

@@ -107,6 +107,7 @@ pub(crate) struct LeaseState {
     pub(crate) duration_ns: u64,
     clock_ns: Option<u64>,
     regressed: bool,
+    blocked: bool,
     pub(crate) until_ns: u64,
     next_token: u64,
     hb_rounds: VecDeque<HbRound>,
@@ -120,6 +121,7 @@ impl LeaseState {
             duration_ns,
             clock_ns: None,
             regressed: false,
+            blocked: false,
             until_ns: 0,
             next_token: 0,
             hb_rounds: VecDeque::new(),
@@ -151,9 +153,9 @@ impl LeaseState {
     }
 
     /// Returns whether the cached quorum lease is valid at `now_ns`, treating non-monotonic
-    /// `now_ns` or `now_ns >= until_ns` as invalid without mutating state.
+    /// `now_ns`, term-blocked transfers, or `now_ns >= until_ns` as invalid without mutating state.
     pub(crate) fn is_valid_at(&self, now_ns: u64) -> bool {
-        !self.is_clock_regressed_at(now_ns) && now_ns < self.until_ns
+        !self.blocked && !self.is_clock_regressed_at(now_ns) && now_ns < self.until_ns
     }
 
     /// Returns whether `now_ns` is non-monotonic relative to observed clock readings.
@@ -161,10 +163,22 @@ impl LeaseState {
         self.regressed || self.clock_ns.is_some_and(|prev| now_ns < prev)
     }
 
+    /// Returns whether the monotonic clock is currently in a regressed state.
+    pub(crate) const fn is_regressed(&self) -> bool {
+        self.regressed
+    }
+
+    /// Returns whether leases are blocked for the remainder of the current term.
+    pub(crate) const fn is_blocked(&self) -> bool {
+        self.blocked
+    }
+
     /// Returns whether the cached lease is valid at the current recorded clock.
     pub(crate) fn is_valid(&self) -> bool {
-        self.active_clock_ns()
-            .is_some_and(|now_ns| now_ns < self.until_ns)
+        !self.blocked
+            && self
+                .active_clock_ns()
+                .is_some_and(|now_ns| now_ns < self.until_ns)
     }
 
     /// Clears `until_ns` and all in-flight heartbeat/append send records.
@@ -174,9 +188,26 @@ impl LeaseState {
         self.peer_appends.clear();
     }
 
-    /// Starts a lease-only heartbeat round if an active monotonic clock reading is present,
-    /// returning the 7-byte round token to place in `MsgHeartbeat.context`.
+    /// Blocks lease grants for the remainder of the current term (used when leadership transfer
+    /// starts, because `CAMPAIGN_TRANSFER` bypasses follower `in_lease` guards) and revokes
+    /// active lease state.
+    pub(crate) fn block_for_term(&mut self) {
+        self.blocked = true;
+        self.revoke();
+    }
+
+    /// Clears the per-term lease block and active lease state on a term change (`Raft::reset`).
+    pub(crate) fn clear_term_block(&mut self) {
+        self.blocked = false;
+        self.revoke();
+    }
+
+    /// Starts a lease-only heartbeat round if unblocked and an active monotonic clock reading is
+    /// present, returning the 7-byte round token to place in `MsgHeartbeat.context`.
     pub(crate) fn begin_lease_heartbeat(&mut self) -> Option<[u8; LEASE_TOKEN_BYTES]> {
+        if self.blocked {
+            return None;
+        }
         let send_ns = self.active_clock_ns()?;
         let token = self.allocate_token();
         self.push_round(HbKey::Lease(token), send_ns);
@@ -185,6 +216,9 @@ impl LeaseState {
 
     /// Records a `ReadOnly` heartbeat round carrying `read_ctx || round (8B)`.
     pub(crate) fn begin_readonly_heartbeat(&mut self, read_ctx: &[u8], round: u64) {
+        if self.blocked {
+            return;
+        }
         let Some(send_ns) = self.active_clock_ns() else {
             return;
         };
@@ -219,6 +253,9 @@ impl LeaseState {
     /// Matches a `MsgHeartbeatResponse` from `from` carrying `context`, returning the
     /// `request_send_ns` of the matched heartbeat round if valid and not already acked by `from`.
     pub(crate) fn ack_heartbeat(&mut self, from: NodeId, context: &[u8]) -> Option<u64> {
+        if self.blocked {
+            return None;
+        }
         let key = match_heartbeat_context(context)?;
         let round = self.hb_rounds.iter_mut().find(|round| round.key == key)?;
         let Err(pos) = round.acked.binary_search(&from) else {
@@ -232,6 +269,9 @@ impl LeaseState {
     /// Records a non-empty `MsgAppend` covering `[first_index, last_index]` sent to `peer`.
     /// Entries previously transmitted keep their earliest `send_ns`.
     pub(crate) fn record_append(&mut self, peer: NodeId, first_index: u64, last_index: u64) {
+        if self.blocked {
+            return;
+        }
         let Some(send_ns) = self.active_clock_ns() else {
             return;
         };
@@ -269,6 +309,9 @@ impl LeaseState {
     /// Consumes pending append ranges for `peer` acknowledged through `acked_index` and returns
     /// the latest `request_send_ns` among the newly acknowledged entries.
     pub(crate) fn ack_append(&mut self, peer: NodeId, acked_index: u64) -> Option<u64> {
+        if self.blocked {
+            return None;
+        }
         let state = self.peer_find_mut(peer)?;
         let mut latest: Option<u64> = None;
         while let Some(front) = state.ranges.front_mut() {

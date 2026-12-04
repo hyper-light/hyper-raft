@@ -94,9 +94,15 @@ It is Raft as Ongaro's thesis states it, with these extensions:
   again at room for a whole append or half of it; and a heartbeat's answer that says how far the member's
   log goes (`HeartbeatAnswers::Position`, the default; `HeartbeatAnswers::Bare` is raft-rs's,
   which the differential runs);
-- ReadIndex (quorum-confirmed, no lease), with one round of heartbeats for every read asked since
+- ReadIndex (quorum-confirmed by default), with one round of heartbeats for every read asked since
   the last `Ready` (`ReadRounds::Shared`, the default; `ReadRounds::Each` is raft-rs's round per
-  read, which the differential runs), and snapshots;
+  read, which the differential runs), opt-in sans-io bounded-clock `LeaseRead`
+  (`Config::lease_read: Option<LeaseReadConfig>`, default `None` for zero clock assumptions and
+  differential parity; caller-fed monotonic `now_ns` via `set_lease_clock` / `tick_at` /
+  `step_at` / `read_index_at`, anchoring strictly at `request_send_ns`, quorum over all voting
+  halves including witnesses and excluding learners, requiring `commit_to_current_term()`, and
+  revoking/falling back to `ReadIndex` on expiry, non-monotonic clock, configuration changes,
+  step-down, and for the remainder of the term when a leadership transfer begins), and snapshots;
 - the fast track (Fast Raft, Castiglia, Goldberg and Patterson, ICDCS 2020) for a group that enables it.
 
 Errors are of three kinds:
@@ -476,7 +482,10 @@ configuration of its group names, the bytes one of its queues may hold, and its 
 A statement that admits nothing is refused: a message that carries no entry, memory that holds fewer
 entries than one message carries (a member could not take a leader's message whole), no member.
 The members bound is a configuration's, and every member of a group states the same, as each opens
-with the same fast track. A leader proposes no change past it: the entry keeps its place and states
+with the same fast track (`Config::stated_members` / `Raft::grow_members` may raise `limits.members`
+when a state machine's log/image carries a higher bound, and `Raft::set_max_size_per_msg` /
+`RawNode::set_max_size_per_msg` adjusts `max_size_per_msg` within `max_uncommitted_size`). A leader
+proposes no change past it: the entry keeps its place and states
 nothing, as a second change does while one waits. A member given a configuration past it, from its
 log, a snapshot or its storage at open, stops, an `Invariant`, for its group's other members hold
 the configuration and going on without it would leave this one in another. What a member counts
@@ -881,9 +890,17 @@ tick). That breaks Raft's timing requirement, broadcast time well under the elec
 (Ongaro's thesis §3.4), on the followers' side alone.
 
 The rule. `Raft::set_quorum_patience(ticks)` gives a leader `ticks` beyond its election timeout
-before it checks. The check is a liveness device only (thesis §6.2): no read is answered by a lease
-(reads are ReadIndex reads a quorum confirms, and a leader answers alone only as the one voter), and
-a deposed leader commits nothing without a quorum. Checking later deposes no sound leader whose
+before it checks. By default (when `Config::lease_read` is `None`), the check is a liveness device
+only (thesis §6.2): reads are ReadIndex reads a quorum confirms (a leader answers alone only as
+the one voter), and a deposed leader commits nothing without a quorum. Enabling opt-in
+`LeaseRead` (`Config::lease_read = Some(LeaseReadConfig { lease_duration_ns })`) forbids quorum
+patience (`quorum_patience == 0`), requires `lease_duration_ns > 0`, `check_quorum == true`, and
+`Elections::Ticks`, and requires callers to size `lease_duration_ns` strictly below the minimum
+election timeout minus worst-case clock drift and tick jitter so followers' `check_quorum` leases
+cannot expire before the leader's lease; starting a transfer (`transfer_leader` or
+`hand_leadership_on`) blocks leases for the rest of that term because `CAMPAIGN_TRANSFER` bypasses
+follower `in_lease` checks (`lease_until_ns() == 0` and `lease_valid_at(...) == false` agree with
+each other and fall back cleanly to `ReadIndex`). Checking later deposes no sound leader whose
 followers answer late, and lets one that is cut off take requests a little longer.
 
 - **Its own counter.** The check counts `quorum_elapsed`; a transfer's give-up keeps the election

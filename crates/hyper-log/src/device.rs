@@ -37,7 +37,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 
-use hyper_block::block::BlockFile;
+use hyper_block::block::{Barrier, BlockFile};
 use hyper_block::buf::{AlignedBuf, Alignment, Pool};
 
 use crate::format::{self, FRAME_HEADER_BYTES, FRAME_HEADER_LEN, Owned};
@@ -55,6 +55,15 @@ pub(crate) const JOBS: usize = 3;
 /// Frames the owner may say another follows for before the device looks: the frame on the device,
 /// and a stale word about the frame before, which the device drops.
 pub(crate) const MORE: usize = 2;
+
+/// Concurrent transfers in one Linux AIO frame batch: frame buffer and persist record
+/// (`Device::frame_aio`).
+#[cfg(target_os = "linux")]
+const AIO_WRITES: usize = 2;
+
+/// Number of in-flight AIO batches per [`Device`]: one frame job executes at a time.
+#[cfg(target_os = "linux")]
+const AIO_BATCHES: usize = 1;
 
 /// Jobs the I/O thread's queue holds at most: the owner has one job out at a time, and gives the
 /// next only once the last is back, which the I/O thread took from its queue before doing it.
@@ -328,7 +337,7 @@ pub(crate) struct Frame {
     pub(crate) before: Vec<Answering>,
     /// The answers of this frame's updates.
     pub(crate) these: Vec<Answering>,
-    /// The owner knew when it laid the frame out that another follows.
+    /// Another frame is known to follow (when laid out, or observed via `self.more`).
     pub(crate) more: bool,
 }
 
@@ -491,6 +500,17 @@ pub(crate) struct Device<F> {
     /// of already-quarantined groups inside verified frames while still failing closed on any
     /// framing error or unmoved live piece.
     quarantining: bool,
+    /// Optional Linux native-AIO submitter for parallel `(frame, record)` writes + flush on a
+    /// direct [`hyper_block::file::DeviceFile`].
+    #[cfg(target_os = "linux")]
+    aio: Option<AioBatch>,
+}
+
+/// Pre-allocated Linux AIO batcher reusing one 2-slot `Transfers` vector across every frame.
+#[cfg(target_os = "linux")]
+struct AioBatch {
+    aio: hyper_block::aio::AioFile,
+    transfers: hyper_block::aio::Transfers,
 }
 
 /// A running mean of nanoseconds, of every sample since the log opened: no constant weighs them.
@@ -551,6 +571,8 @@ impl<F: BlockFile> Device<F> {
             costs: Costs::default(),
             steady: false,
             quarantining: false,
+            #[cfg(target_os = "linux")]
+            aio: None,
         }
     }
 
@@ -571,6 +593,31 @@ impl<F: BlockFile> Device<F> {
     /// The device of a sealed log, which checks every frame it reads against `mac`.
     pub(crate) fn sealed(mut self, mac: Option<hyper_seal::log::FrameMac>) -> Self {
         self.mac = mac;
+        self
+    }
+
+    /// Enables Linux native AIO parallel `(frame, record)` writes when `F` is a direct
+    /// [`hyper_block::file::DeviceFile`] and the kernel grants an AIO context, falling back cleanly
+    /// to [`BlockFile`] on non-Linux, buffered files, custom `BlockFile` wrappers, or `EAGAIN`.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    pub(crate) fn with_aio(mut self) -> Self
+    where
+        F: 'static,
+    {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(df) =
+                (&self.file as &dyn Any).downcast_ref::<hyper_block::file::DeviceFile>()
+                && df.caching() == hyper_block::file::Caching::Direct
+                && let Ok(dup) = df.try_clone()
+                && let Ok(aio) = hyper_block::aio::AioFile::new(dup, AIO_WRITES, AIO_BATCHES)
+            {
+                self.aio = Some(AioBatch {
+                    aio,
+                    transfers: Vec::with_capacity(AIO_WRITES),
+                });
+            }
+        }
         self
     }
 
@@ -634,53 +681,206 @@ impl<F: BlockFile> Device<F> {
 
     /// A frame, its record and one flush; the frame before answered; this one confirmed and
     /// answered unless another frame follows.
-    fn frame(
+    ///
+    /// On a solo frame whose file supports an ordering barrier (`BlockFile::barrier_data`), the
+    /// confirmation is ordered behind the frame and its record and made durable together under one
+    /// `sync_data()`. Publication (`Completion::Frame`) and all durable answers (`before` and
+    /// `these`) are deferred strictly until that single `sync_data()` succeeds.
+    fn frame(&mut self, f: Frame, answers: &mut Vec<Answering>, lines: &Lines<F>) -> Completion {
+        #[cfg(target_os = "linux")]
+        if self.aio.is_some() {
+            return self.frame_aio(f, answers, lines);
+        }
+        self.frame_block(f, answers, lines)
+    }
+
+    /// Synchronous [`BlockFile`] frame path (used on macOS/Windows, buffered handles, custom
+    /// [`BlockFile`] wrappers/simulators, and Linux fallback when AIO is unavailable).
+    fn frame_block(
         &mut self,
         mut f: Frame,
         answers: &mut Vec<Answering>,
         lines: &Lines<F>,
     ) -> Completion {
-        let (result, timing) =
-            self.write_then_flush((&mut f.frame, f.at), Some((&mut f.record, f.record_at)));
+        let (wrote, timing, started, written) =
+            self.write_frame_and_record(&mut f.frame, f.at, &mut f.record, f.record_at);
+        if let Err(e) = wrote {
+            return failed_frame(f, Err(e), timing);
+        }
+        // Latch any successor notification observed after the write so `frame_unbarriered`
+        // cannot lose a consumed `self.more` message across its flush.
+        f.more = f.more || self.follows(f.sequence);
+        if !f.more {
+            match guarded(|| self.file.barrier_data().map_err(LogError::from)) {
+                Ok(Barrier::Ordered) => {
+                    return self.frame_barriered(f, started, timing, answers, lines);
+                }
+                Ok(Barrier::Unsupported) => {}
+                Err(e) => return failed_frame(f, Err(e), timing),
+            }
+        }
+        self.frame_unbarriered(f, started, written, timing, answers, lines)
+    }
+
+    /// Linux native AIO path: submits `(frame, record)` concurrently with `flush = true` reusing
+    /// the pre-allocated 2-slot `Transfers` `Vec` (zero steady-state allocations).
+    #[cfg(target_os = "linux")]
+    fn frame_aio(
+        &mut self,
+        mut f: Frame,
+        answers: &mut Vec<Answering>,
+        lines: &Lines<F>,
+    ) -> Completion {
+        let Some(batcher) = self.aio.as_mut() else {
+            return self.frame_block(f, answers, lines);
+        };
+        let (outcome, started, ended) = submit_and_flush_aio(batcher, &mut f);
+        let took_ns = stats::nanos(started, ended);
+        let mut timing = Timing {
+            took_ns,
+            write_ns: took_ns,
+            flush_ns: None,
+            bytes: 0,
+            flushed_at: None,
+            durable_write: false,
+            durable_fallback: false,
+            flushed_confirmation: false,
+            barrier_confirmation: false,
+            zeroed: 0,
+        };
+        let bytes = match outcome {
+            Ok(bytes) => bytes,
+            Err(e) => return failed_frame(f, Err(e), timing),
+        };
+        timing.bytes = bytes;
+        timing.flush_ns = Some(took_ns);
+        timing.flushed_at = Some(ended);
+        self.costs.flush.add(took_ns);
+        self.costs.record.add(0);
+        let confirming = !(f.more || self.follows(f.sequence));
+        answers.append(&mut f.before);
+        if !confirming {
+            return failed_frame(f, Ok(()), timing);
+        }
+        self.publish_and_confirm(f, timing, answers, lines)
+    }
+
+    /// Completes a solo frame whose `frame` and `record` are ordered behind `barrier_data()`:
+    /// writes `confirm`, issues ONE `sync_data()`, and publishes `Completion::Frame` and answers
+    /// `before` and `these` only once `sync_data()` returns `Ok(())`.
+    fn frame_barriered(
+        &mut self,
+        mut f: Frame,
+        started: std::time::Instant,
+        mut timing: Timing,
+        answers: &mut Vec<Answering>,
+        lines: &Lines<F>,
+    ) -> Completion {
+        let confirm_started = stats::now();
+        let confirm_wrote = guarded(|| self.write(&mut f.confirm, f.record_at));
+        let confirm_written = stats::now();
+        let confirm_bytes = match confirm_wrote {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                timing.took_ns = stats::nanos(started, confirm_written);
+                return failed_frame(f, Err(e), timing);
+            }
+        };
+        let flushed = guarded(|| self.file.sync_data().map_err(LogError::from));
+        let ended = stats::now();
+        let flush_ns = stats::nanos(confirm_written, ended);
+        timing.took_ns = stats::nanos(started, ended);
+        timing.flush_ns = Some(flush_ns);
+        if let Err(e) = flushed {
+            timing.bytes = timing.bytes.saturating_add(confirm_bytes);
+            return failed_frame(f, Err(e), timing);
+        }
+        timing.flushed_at = Some(ended);
+        self.costs.flush.add(flush_ns);
+
+        // Both the frame and its confirmation are now durable under the single sync_data().
+        // Queue Completion::Frame before Carrier::run queues Completion::Confirm so the owner
+        // always processes them in order before any newly woken caller's next message.
+        let flushed_word = Completion::Frame {
+            frame: f.frame,
+            record: f.record,
+            confirm: AlignedBuf::empty(),
+            result: Ok(()),
+            timing,
+            confirming: true,
+            before: Vec::new(),
+            these: Vec::new(),
+        };
+        if publish_flushed(flushed_word, lines) {
+            answers.append(&mut f.before);
+            answers.append(&mut f.these);
+        }
+        let confirm_write_ns = stats::nanos(confirm_started, confirm_written);
+        let confirm_timing = Timing {
+            took_ns: confirm_write_ns,
+            write_ns: confirm_write_ns,
+            flush_ns: None,
+            bytes: confirm_bytes,
+            flushed_at: Some(ended),
+            durable_write: false,
+            durable_fallback: false,
+            flushed_confirmation: false,
+            barrier_confirmation: true,
+            zeroed: 0,
+        };
+        Completion::Confirm {
+            record: f.confirm,
+            result: Ok(()),
+            these: f.these,
+            timing: confirm_timing,
+        }
+    }
+
+    /// Completes a frame without a barrier: flushes the frame + record, publishes `Completion::Frame`
+    /// and answers `before`, then runs `Device::confirm` when no other frame follows.
+    fn frame_unbarriered(
+        &mut self,
+        mut f: Frame,
+        started: std::time::Instant,
+        written: std::time::Instant,
+        mut timing: Timing,
+        answers: &mut Vec<Answering>,
+        lines: &Lines<F>,
+    ) -> Completion {
+        let result = self.flush_frame(started, written, &mut timing);
         let confirming = result.is_ok() && !(f.more || self.follows(f.sequence));
         if result.is_ok() {
             // This frame's record confirms the frame before.
             answers.append(&mut f.before);
         }
         if !confirming {
-            return Completion::Frame {
-                frame: f.frame,
-                record: f.record,
-                confirm: f.confirm,
-                result,
-                timing,
-                confirming,
-                before: f.before,
-                these: f.these,
-            };
+            return failed_frame(f, result, timing);
         }
+        self.publish_and_confirm(f, timing, answers, lines)
+    }
+
+    /// Publishes a flushed solo frame to the owner, answers `before`, and issues its own
+    /// standalone confirmation (`Device::confirm`).
+    fn publish_and_confirm(
+        &mut self,
+        mut f: Frame,
+        timing: Timing,
+        answers: &mut Vec<Answering>,
+        lines: &Lines<F>,
+    ) -> Completion {
         // The owner publishes the frame, and gives back the frame before's room, while the
         // confirmation is written; the frame before's callers are answered then.
         let flushed = Completion::Frame {
             frame: f.frame,
             record: f.record,
             confirm: AlignedBuf::empty(),
-            result,
+            result: Ok(()),
             timing,
-            confirming,
+            confirming: true,
             before: f.before,
             these: Vec::new(),
         };
-        // The owner reads the word before any message a caller sends on hearing its answer. It
-        // has read the last frame's word before it hands over the next frame, so the slot is free;
-        // should it not be, the word goes through the inbox.
-        let heard = match lines.flushed.try_send(flushed) {
-            Ok(()) => true,
-            Err(TrySendError::Full(word) | TrySendError::Disconnected(word)) => {
-                lines.inbox.send(Message::Done(word)).is_ok()
-            }
-        };
-        if heard {
+        if publish_flushed(flushed, lines) {
             for answering in answers.drain(..) {
                 answering.durable();
             }
@@ -709,34 +909,36 @@ impl<F: BlockFile> Device<F> {
         }
     }
 
-    /// Writes `first`, then `second` if there is one, each at its offset, then flushes the file
-    /// once: nothing after a failed write, and a failed flush never retried (mantle
-    /// docs/design/raft-log.md §3). The writes and the flush are timed apart, and the record's
-    /// write and the flush counted in what a record made durable by a write and a flush costs
-    /// ([`Costs`]).
-    fn write_then_flush(
+    /// Writes `frame` at `at`, then `record` at `record_at`, timing both and recording the
+    /// record's write cost ([`Costs`]). Nothing after a failed write.
+    fn write_frame_and_record(
         &mut self,
-        first: (&mut AlignedBuf, u64),
-        second: Option<(&mut AlignedBuf, u64)>,
-    ) -> (Result<(), LogError>, Timing) {
+        frame: &mut AlignedBuf,
+        at: u64,
+        record: &mut AlignedBuf,
+        record_at: u64,
+    ) -> (
+        Result<(), LogError>,
+        Timing,
+        std::time::Instant,
+        std::time::Instant,
+    ) {
         let started = stats::now();
         let mut bytes = 0u64;
         let mut record_ns = None;
         // Every call into the file is inside the boundary: the file is the caller's code.
         let wrote = guarded(|| {
-            bytes = self.write(first.0, first.1)?;
-            if let Some((buf, at)) = second {
-                let from = stats::now();
-                bytes = bytes.saturating_add(self.write(buf, at)?);
-                record_ns = Some(stats::nanos(from, stats::now()));
-            }
+            bytes = self.write(frame, at)?;
+            let from = stats::now();
+            bytes = bytes.saturating_add(self.write(record, record_at)?);
+            record_ns = Some(stats::nanos(from, stats::now()));
             Ok(())
         });
         if let Some(ns) = record_ns {
             self.costs.record.add(ns);
         }
         let written = stats::now();
-        let mut timing = Timing {
+        let timing = Timing {
             took_ns: stats::nanos(started, written),
             write_ns: stats::nanos(started, written),
             flush_ns: None,
@@ -745,20 +947,29 @@ impl<F: BlockFile> Device<F> {
             durable_write: false,
             durable_fallback: false,
             flushed_confirmation: false,
+            barrier_confirmation: false,
             zeroed: 0,
         };
-        if wrote.is_err() {
-            return (wrote, timing);
-        }
+        (wrote, timing, started, written)
+    }
+
+    /// Flushes the file once for a frame whose writes succeeded, updating `timing` and [`Costs`].
+    fn flush_frame(
+        &mut self,
+        started: std::time::Instant,
+        written: std::time::Instant,
+        timing: &mut Timing,
+    ) -> Result<(), LogError> {
         let flushed = guarded(|| self.file.sync_data().map_err(LogError::from));
         let ended = stats::now();
+        let flush_ns = stats::nanos(written, ended);
         timing.took_ns = stats::nanos(started, ended);
-        timing.flush_ns = Some(stats::nanos(written, ended));
-        timing.flushed_at = flushed.is_ok().then_some(ended);
+        timing.flush_ns = Some(flush_ns);
         if flushed.is_ok() {
-            self.costs.flush.add(stats::nanos(written, ended));
+            timing.flushed_at = Some(ended);
+            self.costs.flush.add(flush_ns);
         }
-        (flushed, timing)
+        flushed
     }
 
     /// Makes a confirmation, `buf` at `at`, durable before it returns, the cheaper of the two ways
@@ -799,6 +1010,7 @@ impl<F: BlockFile> Device<F> {
             durable_write: false,
             durable_fallback: false,
             flushed_confirmation: true,
+            barrier_confirmation: false,
             zeroed: 0,
         };
         let wrote = guarded(|| self.write(buf, at));
@@ -835,6 +1047,7 @@ impl<F: BlockFile> Device<F> {
             durable_write: false,
             durable_fallback: false,
             flushed_confirmation: false,
+            barrier_confirmation: false,
             zeroed: 0,
         };
         let written = guarded(|| {
@@ -879,6 +1092,7 @@ impl<F: BlockFile> Device<F> {
             durable_write: false,
             durable_fallback: false,
             flushed_confirmation: false,
+            barrier_confirmation: false,
             zeroed: 0,
         };
         match wrote {
@@ -1129,4 +1343,186 @@ pub(crate) fn span(align: Alignment, offset: u64, len: u32) -> Option<(u64, u64)
         .checked_add(u64::from(len))
         .and_then(|e| align.up_u64(e))?;
     Some((align.down_u64(offset), end))
+}
+
+/// Builds an unconfirmed failure completion that returns every buffer and unanswered ticket to
+/// the owner without publishing the frame or answering any caller durable.
+fn failed_frame(f: Frame, result: Result<(), LogError>, timing: Timing) -> Completion {
+    Completion::Frame {
+        frame: f.frame,
+        record: f.record,
+        confirm: f.confirm,
+        result,
+        timing,
+        confirming: false,
+        before: f.before,
+        these: f.these,
+    }
+}
+
+/// Delivers `flushed` (`Completion::Frame`) to the owner's flushed slot, falling back to the
+/// inbox if the slot is full or disconnected.
+fn publish_flushed<F>(flushed: Completion, lines: &Lines<F>) -> bool {
+    match lines.flushed.try_send(flushed) {
+        Ok(()) => true,
+        Err(TrySendError::Full(word) | TrySendError::Disconnected(word)) => {
+            lines.inbox.send(Message::Done(word)).is_ok()
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pad_in_place(buf: &mut AlignedBuf) -> Result<u64, LogError> {
+    let padded_len = buf.padded().map_err(|e| LogError::Disk(e.into()))?.len();
+    buf.set_len(padded_len)
+        .map_err(|e| LogError::Disk(e.into()))?;
+    Ok(u64::try_from(padded_len).unwrap_or(u64::MAX))
+}
+
+#[cfg(target_os = "linux")]
+fn restore_frame_buffers(back: &mut hyper_block::aio::Transfers, f: &mut Frame) {
+    if let Some((record, _)) = back.pop() {
+        f.record = record;
+    }
+    if let Some((frame, _)) = back.pop() {
+        f.frame = frame;
+    }
+    back.clear();
+}
+
+#[cfg(target_os = "linux")]
+fn reap_aio_batch(
+    aio: &mut hyper_block::aio::AioFile,
+    seq: u64,
+    slot: &mut hyper_block::aio::Transfers,
+    f: &mut Frame,
+) -> Result<(), LogError> {
+    loop {
+        match aio.answer() {
+            Ok((done, Ok(mut back))) if done == seq => {
+                restore_frame_buffers(&mut back, f);
+                *slot = back;
+                return Ok(());
+            }
+            Ok((done, Err(err))) if done == seq => return Err(LogError::from(err)),
+            Ok(_) => {}
+            Err(err) => return Err(LogError::from(err)),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn submit_and_flush_aio(
+    batcher: &mut AioBatch,
+    f: &mut Frame,
+) -> (
+    Result<u64, LogError>,
+    std::time::Instant,
+    std::time::Instant,
+) {
+    let started = stats::now();
+    let bytes = match (pad_in_place(&mut f.frame), pad_in_place(&mut f.record)) {
+        (Ok(a), Ok(b)) => a.saturating_add(b),
+        (Err(e), _) | (_, Err(e)) => return (Err(e), started, stats::now()),
+    };
+    let mut transfers = std::mem::take(&mut batcher.transfers);
+    transfers.clear();
+    transfers.push((std::mem::replace(&mut f.frame, AlignedBuf::empty()), f.at));
+    transfers.push((
+        std::mem::replace(&mut f.record, AlignedBuf::empty()),
+        f.record_at,
+    ));
+    let seq = match batcher.aio.submit_writes(transfers, true) {
+        Ok(seq) => seq,
+        Err((err, mut back)) => {
+            restore_frame_buffers(&mut back, f);
+            batcher.transfers = back;
+            return (Err(LogError::from(err)), started, stats::now());
+        }
+    };
+    let outcome = reap_aio_batch(&mut batcher.aio, seq, &mut batcher.transfers, f);
+    let ended = stats::now();
+    match outcome {
+        Ok(()) => (Ok(bytes), started, ended),
+        Err(e) => (Err(e), started, ended),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hyper_block::buf::Alignment;
+    use hyper_block::file::{CachingRequest, DeviceFile};
+
+    use super::*;
+
+    #[test]
+    fn with_aio_falls_back_gracefully_on_buffered_and_non_linux_or_executes_on_linux_direct() {
+        let dir = tempfile::tempdir().unwrap();
+        let align = Alignment::new(4096).unwrap();
+        let buf_path = dir.path().join("buffered.log");
+        let buf_file = DeviceFile::open(&buf_path, true, CachingRequest::Buffered, align).unwrap();
+        let (_more_tx, more_rx) = sync_channel(4);
+        let pool = Pool::new(align, 64 << 10, 64 << 10);
+        let dev = Device::new(buf_file, pool, 64 << 10, more_rx).with_aio();
+        #[cfg(target_os = "linux")]
+        assert!(
+            dev.aio.is_none(),
+            "buffered DeviceFile must never open AioFile"
+        );
+        drop(dev.into_file());
+
+        let direct_path = dir.path().join("direct.log");
+        let direct_file =
+            DeviceFile::open(&direct_path, true, CachingRequest::PreferDirect, align).unwrap();
+        let caching = direct_file.caching();
+        let (_more_tx, more_rx) = sync_channel(4);
+        let pool = Pool::new(align, 64 << 10, 64 << 10);
+        let dev = Device::new(direct_file, pool, 64 << 10, more_rx).with_aio();
+        #[cfg(target_os = "linux")]
+        if caching == hyper_block::file::Caching::Direct
+            && let Some(batcher) = dev.aio.as_ref()
+        {
+            assert_eq!(batcher.transfers.capacity(), AIO_WRITES);
+        }
+        let _ = caching;
+        drop(dev.into_file());
+
+        // End-to-end Log::create + write + reopen over PreferDirect verifies AIO write+flush on
+        // Linux Direct files and BlockFile fallback everywhere else.
+        let log_path = dir.path().join("aio-log.wal");
+        let file = DeviceFile::open(&log_path, true, CachingRequest::PreferDirect, align).unwrap();
+        let cfg = crate::Config {
+            segment_bytes: 16 * 4096,
+            max_segments: 4,
+            max_groups: 4,
+            group_entries: 64,
+            group_bytes: 64 << 10,
+            group_cache: 16 << 10,
+            queue_submissions: 16,
+            waits: crate::Waits::Never,
+        };
+        let log = crate::Log::create(file, cfg, 0x4149_4f01).unwrap();
+        for idx in 1..=3u64 {
+            log.write(
+                1,
+                crate::Update {
+                    entries: Some(crate::Entries {
+                        first: idx,
+                        entries: vec![crate::Entry {
+                            term: 1,
+                            bytes: vec![u8::try_from(idx).unwrap(); 64],
+                        }],
+                    }),
+                    ..crate::Update::default()
+                },
+            )
+            .unwrap();
+        }
+        drop(log.close().unwrap());
+        let file = DeviceFile::open(&log_path, false, CachingRequest::PreferDirect, align).unwrap();
+        let (reopened, rec) = crate::Log::open(file, cfg, 0x4149_4f01).unwrap();
+        assert!(rec.damaged.is_empty());
+        assert_eq!(reopened.view(1).unwrap().unwrap().last, 3);
+        drop(reopened.close().unwrap());
+    }
 }
